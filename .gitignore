@@ -39,3 +39,22 @@ __pycache__/
 python/_infinilm.cpython-*.so
 python/infinilm/_lib/*.so
 python/infinilm/licenses/InfiniOps/
+
+# Gemma 4 weights, generated data and temporary logs
+artifacts/
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.wav
+*.npy
+*.log.*
+logs/
+*.tmp
+*.out
+
+# Keep the recovery script and project records under version control
+!/scripts/gemma4/env_setup.sh
+!/AGENTS.md
+!/worklogs/
+!/worklogs/*.md
