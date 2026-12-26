@@ -58,3 +58,7 @@ logs/
 !/AGENTS.md
 !/worklogs/
 !/worklogs/*.md
+
+!/scripts/gemma4/*.sh
+*.so
+*.so.*

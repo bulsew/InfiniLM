@@ -35,9 +35,27 @@ _gemma4_prepend() {
 for _gemma4_dir in /opt/mxdriver/bin "$MACA_PATH/ucx/bin" "$MACA_PATH/ompi/bin" "$MACA_CLANG_PATH"; do
     _gemma4_prepend PATH "$_gemma4_dir"
 done
+# InfiniOps' ATen Pad provider uses the image's existing PyTorch libraries.
+_gemma4_torch_site=/opt/conda/lib/python3.12/site-packages
+for _gemma4_dir in "$_gemma4_torch_site/torch.libs" "$_gemma4_torch_site/torch/lib"; do
+    if [[ -d "$_gemma4_dir" ]]; then
+        _gemma4_prepend LD_LIBRARY_PATH "$_gemma4_dir"
+    fi
+done
+unset _gemma4_torch_site
 for _gemma4_dir in /opt/mxdriver/lib "$MACA_PATH/ucx/lib" "$MACA_PATH/ompi/lib" "$MACA_PATH/lib" "$INFINI_ROOT/lib64" "$INFINI_ROOT/lib"; do
     _gemma4_prepend LD_LIBRARY_PATH "$_gemma4_dir"
 done
 _gemma4_prepend LIBRARY_PATH /opt/mxdriver/lib
-unset _gemma4_dir
+# Keep the coherent project prefix before SDK and package-local libraries,
+# including when this script is sourced repeatedly.
+_gemma4_ld_rest=""
+IFS=: read -r -a _gemma4_ld_parts <<< "${LD_LIBRARY_PATH:-}"
+for _gemma4_dir in "${_gemma4_ld_parts[@]}"; do
+    if [[ -n "$_gemma4_dir" && "$_gemma4_dir" != "$INFINI_ROOT/lib" ]]; then
+        _gemma4_ld_rest+="${_gemma4_ld_rest:+:}$_gemma4_dir"
+    fi
+done
+export LD_LIBRARY_PATH="$INFINI_ROOT/lib${_gemma4_ld_rest:+:$_gemma4_ld_rest}"
+unset _gemma4_dir _gemma4_ld_rest _gemma4_ld_parts
 unset -f _gemma4_prepend

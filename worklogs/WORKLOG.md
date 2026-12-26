@@ -1,3 +1,14 @@
+# 全项目工作日志
+
+## 步骤总览目录表
+
+| Step 编号 | 状态 | 对应提交 |
+| --- | --- | --- |
+| Step 0.0 | 已完成 | aadccae |
+| Step 1.1 | 已完成 | 本次源码提交，提交后回填 |
+
+---
+
 # **工作日志：Step 0.0 — 沐曦环境检查、仓库备份、Gemma 4 下载与日志规范**
 
 ## **1. 基本信息**
@@ -356,3 +367,275 @@ python -c "import requests; r=requests.get('https://huggingface.co/api/models/go
 
 - **已就绪的输出物**：开发分支、8 个固定版本的子模块、日志规范、恢复脚本和 E2B 完整模型。新会话执行 `cd /data/InfiniLM && source scripts/gemma4/env_setup.sh`。当前为 root 账户，调用 Xmake 时使用 `--root`。该脚本依赖现有镜像的 `/opt/conda` 和 `/opt/maca`。
 - **下一步计划**：Step 1.1 尚未执行。先复核 C550 可见性、MACA 工具链、模型路径以及 C++ ABI=1，再按确认的 Step 1.1 任务推进。未编译 InfiniCore 或 InfiniLM，未做推理测试，未下载其他型号。
+
+---
+
+# **工作日志：Step 1.1 — InfiniCore 安装、双栈错误检查与硬件探针**
+
+## **1. 基本信息**
+
+| 字段 | 内容 |
+| ---- | -------------------------------------- |
+| 所属阶段 | Phase 1（基础编译与硬件验证，正式 M 编号未提供） |
+| 执行状态 | 已完成 |
+| 运行环境 | Ubuntu 24.04.1 / x86_64 / MetaX C550 / MACA 3.10.2.6 / mxcc 1.0.0 / Python 3.12.11 / PyTorch 2.10.0+metax3.10.2.6 / ABI=1 |
+| 前置依赖 | Step 0.0（提交 aadccae，确认已满足） |
+
+## **2. 这一步干了什么（目标与结果摘要）**
+
+- 将日志改为单文件顺序追加，Step 0.0 的 24,662 字节正文原样迁入 WORKLOG.md，并删除原独立日志文件。
+- 将 InfiniCore 的运行时库 InfiniRT、算子库 InfiniOps、通信库 InfiniCCL 安装到 /data/.infini/lib，统一使用 ABI=1。ABI 是 C++ 程序与库之间必须一致的二进制接口设置。
+- 新增 MACA/HPCC 双栈头文件、每次发射都执行的错误检查、.maca 编译规则和 BF16 加法探针。BF16 是使用 16 位存储的 bfloat16 浮点格式。
+- 通过 Pybind11 将探针暴露为 infinilm.gemma4_check_hardware_probe，使用项目 Python 环境安装 InfiniLM，保留镜像原有 PyTorch。
+- 四项硬门禁全部通过。若省略本步，后续会在链接时缺失底层库，或在核函数发射失败后无法及时获得带上下文的错误。
+
+## **3. 具体怎么干的（按执行顺序逐项记录）**
+
+### **3.1 迁移日志并复核运行环境**
+
+- **目的**：先统一后续记录位置，再取得显存基线和 ABI 实测值。
+- **执行命令**：
+
+```bash
+cd /data/InfiniLM
+source scripts/gemma4/env_setup.sh
+git status -sb
+cat AGENTS.md
+mx-smi > build/gemma4-step1.1/baseline.log
+export ABI_FLAG=$(python3 -c 'import torch; print(int(torch._C._GLIBCXX_USE_CXX11_ABI))')
+echo ABI_FLAG=$ABI_FLAG
+git rm worklogs/Step_0.0.md
+git check-ignore worklogs/WORKLOG.md
+```
+
+迁移程序读取原文件字节，写入总览表、分隔线和完整原文。复核时实际执行以下命令。
+
+```bash
+cd /data/InfiniLM
+source scripts/gemma4/env_setup.sh
+python3 - <<'PY'
+from pathlib import Path
+import subprocess
+old = subprocess.check_output(['git', 'show', 'aadccae:worklogs/Step_0.0.md'])
+current = Path('worklogs/WORKLOG.md').read_bytes()
+assert old in current
+print('STEP_0_0_MIGRATION_EXACT', len(old))
+PY
+```
+
+- **涉及文件与改动说明**：AGENTS.md 改用 worklogs/WORKLOG.md，保留原有四项写作要求和七节模板。WORKLOG.md 顶部增加 Step 编号、状态、对应提交三列表。
+- **关键参数与决策依据**：实测 ABI_FLAG=1，显存基线 860/65536 MiB，无 GPU 计算进程。WORKLOG.md 未被忽略。所有构建脚本均先加载 env_setup.sh。
+
+### **3.2 按依赖顺序编译安装三个底层库**
+
+- **目的**：检查真实构建入口，完整安装 InfiniLM 链接所需的动态库。
+- **执行命令**：
+
+```bash
+cd /data/InfiniLM
+source scripts/gemma4/env_setup.sh
+sed -n '170,270p' third_party/InfiniCore/README.md
+find third_party/InfiniCore -maxdepth 3 -name CMakeLists.txt -o -name xmake.lua
+bash scripts/gemma4/build_infinicore.sh
+ls -lh /data/.infini/lib/*.so*
+```
+
+- **涉及文件与改动说明**：
+  - scripts/gemma4/build_infinicore.sh 新建。依次配置、构建和安装 InfiniRT、InfiniOps、InfiniCCL，默认并行数为 8。
+  - scripts/gemma4/patches/infiniops-aten-constant-pad.patch 新建。为固定版本补齐常量 Pad 的 CPU/MetaX 实现，调用镜像内 ATen 的 constant_pad_nd_out。ATen 是 PyTorch 的底层张量算子接口。
+  - scripts/gemma4/patches/infiniops-optional-api.patch 新建。为主仓库引用但当前设备没有实现的算子生成真实基类接口和空实现列表，调用时仍报告不支持。
+  - 两份补丁在构建时应用，脚本退出时撤销本次应用的补丁。未改变任何子模块提交号。
+- **关键参数与决策依据**：
+  - 三个组件均使用 CMake，生成器为 Ninja。共同设置 Release、WITH_METAX=ON、WITH_CPU=ON、CMAKE_INSTALL_PREFIX=/data/.infini、CMAKE_INSTALL_LIBDIR=lib。
+  - CMAKE_C_FLAGS 和 CMAKE_CXX_FLAGS 都显式带 -D_GLIBCXX_USE_CXX11_ABI=1。
+  - InfiniOps 指定 INFINI_RT_ROOT=/data/.infini，GENERATE_PYTHON_BINDINGS=OFF，WITH_TORCH=ON，INFINI_OPS_TORCH_OPS=pad，并增加 /opt/maca/tools/cu-bridge/include。
+  - InfiniOps 显式保留 /opt/maca/mxgpu_llvm/lib/libomp.so 的链接依赖，解决 __kmpc_fork_call 未定义符号。
+  - InfiniCCL 指定 WITH_MCCL=ON、AUTO_DETECT_BACKENDS=OFF。MCCL 是 MACA 提供的显卡集合通信库。
+  - INFINI_OPS_DECLARE_ONLY 从主仓库实际引用和固定版本的 base 头文件交集生成。未实现算子的 active_implementation_indices 为空，未增加虚假计算实现。
+
+### **3.3 实现双栈兼容和受检错误宏**
+
+- **目的**：统一 SDK 接口、浮点转换和核函数错误处理。
+- **执行命令**：
+
+```bash
+cd /data/InfiniLM
+source scripts/gemma4/env_setup.sh
+find /opt/maca/include /opt/maca/mxgpu_llvm -iname '*bf16*' -o -iname '*bfloat*'
+mxcc -x hpcc -O3 -std=c++17 -fPIC -D_GLIBCXX_USE_CXX11_ABI=1   -c csrc/models/gemma4/kernels/gemma4_probe.maca   -o build/gemma4-step1.1/probe-smoke.o
+mxcc -x maca -O3 -std=c++17 -fPIC -D_GLIBCXX_USE_CXX11_ABI=1   -c csrc/models/gemma4/kernels/gemma4_probe.maca   -o build/gemma4-step1.1/probe-smoke.o
+```
+
+- **涉及文件与改动说明**：
+  - csrc/models/gemma4/kernels/gemma4_maca_compat.h 新建。使用 USE_HPCC_MARS / __HPCC__ 和 __has_include 选择 HPCC/Mars 或 MACA 头文件。
+  - 映射 BF16 类型、stream 类型、错误查询、流同步、异步复制、复制方向和异步清零。补充探针所需的设备属性、显存分配释放和流创建销毁接口。
+  - kMetaXWavefrontSize=64。bf16_to_f32 调用 __bfloat162float，f32_to_bf16 调用 __float2bfloat16_rn，实现最接近值且中点取偶数的 RNE 舍入。
+  - is_sync_debug_enabled 使用静态缓存，只有 GEMMA4_SYNC_DEBUG 严格等于字符串 "1" 时开启。
+  - GEMMA4_CHECK_KERNEL_LAUNCH 永久查询 GetLastError，错误时抛出带 [Gemma4 Kernel Launch Error]、上下文和 SDK 错误字符串的异常。调试开启后另行同步，执行错误使用 [Gemma4 Kernel Exec Error]。
+- **关键参数与决策依据**：当前 SDK 头文件为 mcr/mc_runtime.h 和 common/maca_bfloat16.h，类型为 __maca_bfloat16。mxcc 实测拒绝 -x hpcc，报 language not recognized，改用同仓库底层构建采用的 -x maca 后通过。HPCC 分支保留 -x hpcc，当前机器没有 HPCC，未实机测试该分支。
+
+### **3.4 接入编译规则、Python 绑定并安装 InfiniLM**
+
+- **目的**：让 .maca 对象真正进入目标库，并提供可在 Python 中调用的硬件验证接口。
+- **执行命令**：
+
+```bash
+cd /data/InfiniLM
+source scripts/gemma4/env_setup.sh
+python3 -m pip install janus xxhash --disable-pip-version-check --progress-bar off
+bash scripts/gemma4/build_infinilm.sh
+nm -D python/_infinilm*.so | c++filt | grep 'gemma4::check_hardware_probe'
+```
+
+build_infinilm.sh 实际调用以下构建和安装命令，并设置当前环境的 Pybind11 与 Python 头文件路径。
+
+```bash
+xmake f -y -m release --cxx11-abi="$ABI_FLAG"
+xmake build -v -j "${GEMMA4_BUILD_JOBS:-8}" _infinilm
+python3 -m pip install -e . --no-build-isolation --no-deps --disable-pip-version-check
+```
+
+- **涉及文件与改动说明**：
+  - xmake.lua 注册 maca.kernel，探测 mxcc 或 /opt/hpcc/bin/htcc，使用 C++17、O3、fPIC、ABI=1。HPCC 额外定义 USE_HPCC_MARS。
+  - 通过 table.insert(target:objectfiles(), objectfile) 将探针对象加入最终链接，记录源文件和两个本地头文件的依赖，链接当前 SDK 的运行库。
+  - gemma4_probe.maca 查询设备属性，以独立 stream 和自动释放对象执行 BF16 加法。非法 block_dim 直接交给真实 SDK 发射并由错误宏拦截。
+  - gemma4_probe.h 定义返回结果，gemma4_probe_bindings.cpp 将结果转换为 Python 字典。csrc/pybind11/bindings.cc 注册接口，python/infinilm/__init__.py 对外暴露接口。
+  - env_setup.sh 增加原有 PyTorch 动态库路径，重复加载后仍将 /data/.infini/lib 放在最前。
+- **关键参数与决策依据**：新增依赖 janus 2.1.1 和 xxhash 4.1.0。使用 --no-build-isolation --no-deps 安装 InfiniLM，安装过程没有解析或替换 PyTorch。当前为 root，脚本设置 XMAKE_ROOT=y。
+
+### **3.5 执行门禁、兼容测试和最终重建确认**
+
+- **目的**：用真实设备证明接口、计算、错误拦截、库来源和显存释放符合要求。
+- **执行命令**：
+
+```bash
+cd /data/InfiniLM
+source scripts/gemma4/env_setup.sh
+bash scripts/gemma4/build_infinicore.sh > build/gemma4-step1.1/rebuild-confirm.log 2>&1
+bash scripts/gemma4/build_infinilm.sh > build/gemma4-step1.1/reinstall-confirm.log 2>&1
+bash scripts/gemma4/validate_step1_1.sh > build/gemma4-step1.1/validation-final.log 2>&1
+```
+
+- **涉及文件与改动说明**：
+  - tests/gemma4/test_step1_1_env_probe.py 新建。控制进程不导入 GPU 库，以独立子进程测试默认未设置以及 "0"、"1"、"2" 四个同步开关值，检查静态缓存。
+  - 对 n=1、257、4097 的输出进行独立 Python 数值比对，测试默认 block_dim=256 和错误参数 4096。错误后再执行合法探针，验证错误状态被消费。
+  - 从 /proc/self/maps 读取实际加载路径，并将安装目录内所有底层 .so 都纳入核对。
+  - 子进程全部退出后读取 mx-smi，允许最多 15 秒回收等待，偏差必须不超过 2 MiB。
+  - tests/gemma4/step1_1_pad_check.cpp 和 Xmake 目标 test_gemma4_pad 新建。CPU 与 MetaX 分别验证 2×2 输入填充为 3×4、填充值 -2，并验证未实现接口保持空实现列表和错误返回。
+  - scripts/gemma4/validate_step1_1.sh 新建，统一执行 ABI、依赖、子模块、Pad 测试和四项硬门禁。
+- **关键参数与决策依据**：最终验收原始结果保存在 build/gemma4-step1.1/acceptance.json，原始输出位于 validation-final.log。构建产物和临时日志均留在忽略目录。
+
+### **3.6 检查暂存区并推送 GitHub**
+
+- **目的**：将源码、测试、补丁及累计日志共同保存到指定分支。
+- **执行命令**：
+
+```bash
+cd /data/InfiniLM
+source scripts/gemma4/env_setup.sh
+git diff --check
+git add -- .gitignore AGENTS.md xmake.lua csrc/pybind11/bindings.cc   csrc/models/gemma4 python/infinilm/__init__.py scripts/gemma4   tests/gemma4 worklogs/WORKLOG.md
+git diff --cached --name-status
+git diff --cached --check
+git commit -m "feat(gemma4): complete MetaX Step 1.1 build and hardware probe"
+git push origin feat/gemma4-metax
+git rev-parse HEAD
+git ls-remote origin refs/heads/feat/gemma4-metax
+```
+
+- **涉及文件与改动说明**：日志目录表在源码提交后回填实际提交号，再提交目录表更新。源码和本步完整日志已在源码提交中一起保存。
+- **关键参数与决策依据**：暂存区不包含 build/、artifacts/、.so、权重或临时日志，子模块指针未改变。推送后核对远程分支与本地 HEAD 一致。
+
+## **4. 文件变更清单**
+
+| 文件路径 | 操作类型（新建/修改/删除） | 作用说明 |
+| ----- | -------------- | ---- |
+| AGENTS.md | 修改 | 单文件追加规则，保留写作要求和七节模板 |
+| worklogs/WORKLOG.md | 新建 | 总览表、原始 Step 0.0 和追加的 Step 1.1 |
+| worklogs/Step_0.0.md | 删除 | 正文完整迁移 |
+| .gitignore | 修改 | 放行 gemma4 构建脚本并忽略 .so 产物 |
+| scripts/gemma4/env_setup.sh | 修改 | 安装前缀优先和原有 PyTorch 库路径 |
+| scripts/gemma4/build_infinicore.sh | 新建 | 三库构建、ABI 和补丁自动应用撤销 |
+| scripts/gemma4/build_infinilm.sh | 新建 | Xmake 编译及 Python 安装 |
+| scripts/gemma4/validate_step1_1.sh | 新建 | 统一验收入口 |
+| scripts/gemma4/patches/infiniops-aten-constant-pad.patch | 新建 | 固定依赖的常量 Pad 兼容实现 |
+| scripts/gemma4/patches/infiniops-optional-api.patch | 新建 | 未实现算子的接口与空调度列表 |
+| csrc/models/gemma4/kernels/gemma4_maca_compat.h | 新建 | 双栈、BF16 和受检错误宏 |
+| csrc/models/gemma4/kernels/gemma4_probe.h | 新建 | 探针结果结构和函数声明 |
+| csrc/models/gemma4/kernels/gemma4_probe.maca | 新建 | 设备查询和 BF16 向量加法 |
+| csrc/models/gemma4/gemma4_probe_bindings.cpp | 新建 | Python 探针接口 |
+| csrc/pybind11/bindings.cc | 修改 | 注册探针 |
+| python/infinilm/__init__.py | 修改 | 导出探针 |
+| xmake.lua | 修改 | .maca 编译规则、SDK 链接和 Pad 测试目标 |
+| tests/gemma4/test_step1_1_env_probe.py | 新建 | 四项硬门禁 |
+| tests/gemma4/step1_1_pad_check.cpp | 新建 | CPU/MetaX Pad 与不可用接口测试 |
+
+## **5. 验收测试与定量门禁核对**
+
+- **验证命令**：
+
+```bash
+cd /data/InfiniLM
+source scripts/gemma4/env_setup.sh
+bash scripts/gemma4/validate_step1_1.sh
+readelf -d /data/.infini/lib/libinfiniops.so | grep -E 'NEEDED|RUNPATH'
+git -C third_party/InfiniCore status --short
+git diff --check
+```
+
+- **门禁核对表**：
+
+| 序号 | 验收项 | 目标标准 | 实测结果（附关键原始输出） | 结论 |
+| -- | --- | ---- | ------------- | ----------- |
+| 1 | 动态库纯净性 | 实际加载的全部 InfiniCore 库位于 /data/.infini/lib/ | libinfinirt.so、libinfiniops.so、libinfiniccl.so 全部从指定目录加载，3/3=100%，文件大小分别为 123240、55239872、121384 字节 | PASS |
+| 2 | 硬件参数 | wavefront=64，显存≥64000 MiB | MetaX C550，wavefront_size=64，total_vram_mib=65120，max_threads_per_block=1024 | PASS |
+| 3 | 计算与错误拦截 | max_abs_err=0，关闭同步也能拦截非法发射 | n=1/257/4097 均为 0.0，GEMMA4_SYNC_DEBUG=0 时 0.000770 秒内，block_dim=4096 抛出 [Gemma4 Kernel Launch Error] gemma4_probe bf16_vector_add: invalid configuration argument | PASS |
+| 4 | 进程退出显存 | 相对基线偏差≤2 MiB | baseline=860 MiB，after_exit=860 MiB，delta=0 MiB，无 GPU 进程 | PASS |
+| 5 | ABI 一致 | 所有编译记录 ABI=1 | InfiniRT 3、InfiniOps 26、InfiniCCL 28 条编译记录，ABI1_missing 全为 0，探针返回 cxx11_abi=1 | PASS |
+| 6 | 调试开关 | 仅 "1" 为真且缓存 | 未设置/0/1/2 分别 false/false/true/false，进程内修改变量后缓存值保持不变 | PASS |
+| 7 | Pad 兼容 | CPU/MetaX 数值正确 | CPU Pad shape=3x4 fill=-2 max_abs_err=0；MetaX 同结果 | PASS |
+| 8 | 不可用接口 | 不得误报支持 | CloverBlockConv1d、MatmulWeightNz 实现列表为空，默认 NZ 调用被拒绝 | PASS |
+| 9 | 原 PyTorch | 版本和路径保留 | 2.10.0+metax3.10.2.6，/opt/conda/lib/python3.12/site-packages/torch/__init__.py，ABI=1 | PASS |
+| 10 | 日志迁移 | Step 0.0 原文无修改 | STEP_0_0_MIGRATION_EXACT 24662 | PASS |
+| 11 | 构建可复现性 | 最终脚本可重跑且撤销补丁 | 三库、InfiniLM 重新构建安装完成，子模块工作区干净 | PASS |
+
+HPCC/Mars 分支未执行，当前设备没有对应 SDK。没有故意制造设备执行期间的非法内存访问，因此 [Gemma4 Kernel Exec Error] 分支未做真实故障注入。调试模式的合法同步和发射错误分支均已实际运行。
+
+## **6. 遇到的问题与解决记录**
+
+- **报错现象**：InfiniOps 找不到 cuda_bf16.h。
+- **直接原因**：固定版本的 MetaX 算子引用 CUDA 兼容头，构建没有搜索 MACA 的 cu-bridge 目录。
+- **处理方法**：增加 -I/opt/maca/tools/cu-bridge/include，重新编译成功。
+
+- **报错现象**：mxcc 报 language not recognized: hpcc。
+- **直接原因**：MACA 3.10.2.6 的编译器使用 maca 语言名称。
+- **处理方法**：MACA 使用 -x maca，HPCC 保留 -x hpcc，探针成功编译。
+
+- **报错现象**：一次生成脚本时换行误写为字面量，CMake 缓存出现 GENERATE_PYTHON_BINDINGS=OFFn，安装报缺少 ops.cpython-312-x86_64-linux-gnu.so。
+- **直接原因**：OFFn 被 CMake 解释为真，误进入 Python 扩展安装路径。
+- **处理方法**：修正脚本换行并显式配置 OFF，删除失败安装留下的前缀根目录副本 /data/.infini/libinfiniops.so，正式库安装到 lib/。另一次运行中覆盖脚本造成 unexpected EOF，最终版本已通过 bash -n 和完整重跑。
+
+- **报错现象**：InfiniLM 编译缺少 mcr/mc_runtime.h，随后缺少 Pad 和若干未启用平台的 OperatorFactory。
+- **直接原因**：安装后的公共头文件引用 SDK，且生成器只导出当前设备已启用的算子。Pad 没有 ATen .out schema，自动生成器会跳过。
+- **处理方法**：增加 SDK 头路径、真实常量 Pad 实现及可选接口生成补丁。CPU/MetaX Pad 测试及不可用接口检查通过。
+
+- **报错现象**：首次导入出现 undefined symbol: __kmpc_fork_call。
+- **直接原因**：InfiniOps 的 LLVM OpenMP 调用缺少显式运行库链接。
+- **处理方法**：添加 libomp.so 链接参数，安装后的依赖为 libmxomp.so，最终脚本重跑验证通过。
+
+- **报错现象**：首次导入探针出现 undefined symbol: gemma4::check_hardware_probe。
+- **直接原因**：自定义规则虽然编译了 .maca，对象没有进入实际链接缓存列表。
+- **处理方法**：改用 Xmake 内置规则采用的 target:objectfiles() 登记方式。nm 显示该符号为已定义的 T 类型，重新安装和门禁通过。
+
+- **报错现象**：一次启动测试的远程命令返回缺少 pybind11 及相对路径不存在。
+- **直接原因**：后台启动符改变了命令组作用域，后续命令没有沿用已加载环境。
+- **处理方法**：将整批远端操作放入同一命令组，所有项目脚本也独立加载恢复脚本，重新执行测试通过。
+
+- **报错现象**：SSH 登录仍提示平台附加 RSA 密钥签名错误。
+- **直接原因**：与 Step 0.0 相同的平台附加密钥证明告警，平台侧原因未确认。
+- **处理方法**：没有关闭主机密钥检查，已知主机密钥认证下的连接正常使用，GitHub 推送单独验证。
+
+## **7. 下一步衔接**
+
+- **已就绪的输出物**：ABI=1 的三库安装、已安装 InfiniLM、双栈兼容头、受检错误宏、.maca 规则、硬件探针和累计日志。恢复入口仍为 cd /data/InfiniLM && source scripts/gemma4/env_setup.sh。Python 接口为 infinilm.gemma4_check_hardware_probe(n=4097, block_dim=256)。
+- **下一步计划**：Step 1.2 尚未执行。进入下一步前加载恢复脚本，确认三库路径与 ABI，并依据正式 Step 1.2 任务继续实现。当前已验证基础编译、探针和 Pad 兼容能力，尚未执行 Gemma 4 模型推理。

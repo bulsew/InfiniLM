@@ -11,7 +11,14 @@ namespace infinilm::runtime {
 void bind_runtime(py::module_ &m);
 }
 
+#ifdef GEMMA4_WITH_METAX
+void bind_gemma4_probe(py::module_ &m);
+#endif
+
 PYBIND11_MODULE(_infinilm, m) {
+#ifdef GEMMA4_WITH_METAX
+    bind_gemma4_probe(m);
+#endif
     m.doc() = "InfiniLM Python bindings";
 
     auto core = m.def_submodule("_core");

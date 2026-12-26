@@ -62,6 +62,67 @@ if cxx11_abi and cxx11_abi ~= "" then
     add_defines("_GLIBCXX_USE_CXX11_ABI=" .. cxx11_abi)
 end
 
+-- MACA/HPCC device sources are compiled separately from the host C++ sources.
+local gemma4_gpu_compiler
+local gemma4_hpcc = false
+for _, bindir in ipairs(path.splitenv(os.getenv("PATH") or "")) do
+    local candidate = path.join(bindir, "mxcc")
+    if os.isfile(candidate) then
+        gemma4_gpu_compiler = candidate
+        break
+    end
+end
+if not gemma4_gpu_compiler and os.isfile("/opt/hpcc/bin/htcc") then
+    gemma4_gpu_compiler = "/opt/hpcc/bin/htcc"
+    gemma4_hpcc = true
+end
+
+if gemma4_gpu_compiler then
+    local sdk = gemma4_hpcc and "/opt/hpcc" or (os.getenv("MACA_PATH") or "/opt/maca")
+    add_includedirs(path.join(sdk, "include"))
+end
+
+rule("maca.kernel")
+    set_extensions(".maca")
+    on_load(function (target)
+        if not gemma4_gpu_compiler then
+            raise("maca.kernel requires mxcc or /opt/hpcc/bin/htcc")
+        end
+        target:add("defines", "GEMMA4_WITH_METAX")
+        local sdk = gemma4_hpcc and "/opt/hpcc" or (os.getenv("MACA_PATH") or "/opt/maca")
+        target:add("linkdirs", path.join(sdk, "lib"))
+        target:add("links", gemma4_hpcc and "hcruntime" or "mcruntime")
+    end)
+    on_build_file(function (target, sourcefile, opt)
+        import("core.project.depend")
+        import("utils.progress")
+        local abi = cxx11_abi
+        if abi ~= "1" then
+            raise("Gemma4 MACA kernels require an explicit cxx11-abi=1 configuration")
+        end
+        local objectfile = target:objectfile(sourcefile)
+        table.insert(target:objectfiles(), objectfile)
+        local flags = {"-x", gemma4_hpcc and "hpcc" or "maca", "-O3", "-std=c++17", "-fPIC",
+                       "-D_GLIBCXX_USE_CXX11_ABI=" .. abi}
+        if gemma4_hpcc then
+            table.insert(flags, "-DUSE_HPCC_MARS")
+        end
+        for _, dir in ipairs(target:get("includedirs") or {}) do
+            table.insert(flags, "-I" .. dir)
+        end
+        table.join2(flags, {"-c", sourcefile, "-o", objectfile})
+        depend.on_changed(function ()
+            progress.show(opt.progress, "compiling.maca %s", sourcefile)
+            os.mkdir(path.directory(objectfile))
+            os.vrunv(gemma4_gpu_compiler, flags)
+        end, {dependfile = target:dependfile(objectfile),
+              files = {sourcefile, path.join(path.directory(sourcefile), "gemma4_maca_compat.h"),
+                       path.join(path.directory(sourcefile), "gemma4_probe.h")},
+              values = {gemma4_gpu_compiler, flags},
+              changed = target:is_rebuilt()})
+    end)
+rule_end()
+
 -- Add spdlog from third_party directory
 add_includedirs("third_party/spdlog/include")
 add_includedirs("third_party/json/single_include/")
@@ -105,6 +166,11 @@ target("infinilm_runtime")
         add_rpathdirs("@loader_path")
     end
     add_links("infiniops", "infiniccl", "infinirt", { public = true })
+    if gemma4_gpu_compiler then
+        local sdk = gemma4_hpcc and "/opt/hpcc" or (os.getenv("MACA_PATH") or "/opt/maca")
+        add_linkdirs(path.join(sdk, "lib"), {public = true})
+        add_links(gemma4_hpcc and "hcruntime" or "mcruntime", {public = true})
+    end
 
     add_files("csrc/runtime/*.cc")
     add_files("csrc/runtime/tensor/*.cc")
@@ -133,6 +199,11 @@ target("_infinilm")
     set_kind("shared")
 
     add_deps("infinilm_runtime")
+
+    if gemma4_gpu_compiler then
+        add_rules("maca.kernel")
+        add_files("csrc/models/gemma4/kernels/*.maca")
+    end
 
     if is_plat("linux") then
         add_rpathdirs("$ORIGIN/infinilm/_lib")
@@ -216,3 +287,14 @@ target("test_parallel_topology")
     add_files("test/native/parallel_topology_test.cpp",
               "csrc/engine/distributed/dist_config.cpp")
 target_end()
+
+if gemma4_gpu_compiler then
+    target("test_gemma4_pad")
+        set_default(false)
+        set_kind("binary")
+        set_languages("cxx17")
+        add_deps("infinilm_runtime")
+        add_includedirs("csrc")
+        add_files("tests/gemma4/step1_1_pad_check.cpp")
+    target_end()
+end

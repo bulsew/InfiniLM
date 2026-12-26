@@ -1,0 +1,11 @@
+diff --git a/scripts/generate_wrappers.py b/scripts/generate_wrappers.py
+--- a/scripts/generate_wrappers.py
++++ b/scripts/generate_wrappers.py
+@@ -2128,2 +2128,6 @@
+-            if not implementations:
++            # A multi-backend consumer may reference an unavailable operator.
++            # Emit its real base API and empty dispatch table on explicit opt-in.
++            # The generated dispatcher keeps reporting no active provider.
++            declaration_only = os.environ.get("INFINI_OPS_DECLARE_ONLY", "").split(",")
++            if not implementations and op_name not in declaration_only:
+                 continue

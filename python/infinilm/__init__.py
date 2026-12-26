@@ -20,3 +20,11 @@ __all__ = [
     "RequestOutput",
     "TokenOutput",
 ]
+
+
+# The probe is available when the extension was built with MACA or HPCC.
+import _infinilm as _native
+
+if hasattr(_native, "gemma4_check_hardware_probe"):
+    gemma4_check_hardware_probe = _native.gemma4_check_hardware_probe
+    __all__.append("gemma4_check_hardware_probe")

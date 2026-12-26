@@ -1,0 +1,85 @@
+#include "gemma4_maca_compat.h"
+#include "gemma4_probe.h"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
+namespace gemma4 {
+namespace {
+void check_runtime(gemma4Error_t error, const char *context) {
+    if (error != 0) {
+        throw std::runtime_error(std::string("[Gemma4 Runtime Error] ")
+                                 + context + ": " + gemma4GetErrorString(error));
+    }
+}
+struct Stream {
+    gemma4Stream_t value{};
+    Stream() { check_runtime(gemma4StreamCreate(&value), "create probe stream"); }
+    ~Stream() { (void)gemma4StreamDestroy(value); }
+    Stream(const Stream &) = delete;
+    Stream &operator=(const Stream &) = delete;
+};
+struct Buffer {
+    gemma4_bf16 *value = nullptr;
+    explicit Buffer(std::size_t bytes) {
+        check_runtime(gemma4Malloc(reinterpret_cast<void **>(&value), bytes), "allocate probe buffer");
+    }
+    ~Buffer() { if (value) { (void)gemma4Free(value); } }
+    Buffer(const Buffer &) = delete;
+    Buffer &operator=(const Buffer &) = delete;
+};
+__global__ void bf16_vector_add(const gemma4_bf16 *a, const gemma4_bf16 *b,
+                                gemma4_bf16 *out, std::size_t n) {
+    const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) {
+        out[i] = f32_to_bf16(bf16_to_f32(a[i]) + bf16_to_f32(b[i]));
+    }
+}
+} // namespace
+
+ProbeResult check_hardware_probe(std::size_t n, int block_dim) {
+    if (n == 0 || n > (1U << 24) || block_dim <= 0) {
+        throw std::invalid_argument("probe requires 1 <= n <= 2^24 and block_dim > 0");
+    }
+    int device = 0;
+    gemma4DeviceProp_t properties{};
+    check_runtime(gemma4GetDevice(&device), "get current device");
+    check_runtime(gemma4GetDeviceProperties(&properties, device), "get device properties");
+    ProbeResult result{properties.name, properties.totalGlobalMem / (1024 * 1024),
+                       properties.warpSize, properties.maxThreadsPerBlock,
+                       is_sync_debug_enabled(), {}, 0.0F};
+    std::vector<gemma4_bf16> a(n), b(n), out(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        a[i] = f32_to_bf16((static_cast<int>(i % 17) - 8) * 0.5F);
+        b[i] = f32_to_bf16((static_cast<int>(i % 9) - 4) * 0.25F);
+    }
+    Stream stream;
+    const std::size_t bytes = n * sizeof(gemma4_bf16);
+    Buffer device_data(3 * bytes);
+    auto *da = device_data.value;
+    auto *db = da + n;
+    auto *dc = db + n;
+    check_runtime(gemma4MemcpyAsync(da, a.data(), bytes, gemma4MemcpyHostToDevice, stream.value), "copy a");
+    check_runtime(gemma4MemcpyAsync(db, b.data(), bytes, gemma4MemcpyHostToDevice, stream.value), "copy b");
+    check_runtime(gemma4MemsetAsync(dc, 0, bytes, stream.value), "clear output");
+    // Clear older launch state so the next check belongs to this launch.
+    check_runtime(gemma4GetLastError(), "before probe launch");
+    const unsigned blocks = static_cast<unsigned>((n + block_dim - 1) / block_dim);
+    bf16_vector_add<<<blocks, block_dim, 0, stream.value>>>(da, db, dc, n);
+    GEMMA4_CHECK_KERNEL_LAUNCH(stream.value, "gemma4_probe bf16_vector_add");
+    check_runtime(gemma4MemcpyAsync(out.data(), dc, bytes, gemma4MemcpyDeviceToHost, stream.value), "copy output");
+    check_runtime(gemma4StreamSynchronize(stream.value), "wait for probe output");
+    result.output.reserve(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        const float value = bf16_to_f32(out[i]);
+        const float expected = bf16_to_f32(f32_to_bf16(bf16_to_f32(a[i]) + bf16_to_f32(b[i])));
+        if (!std::isfinite(value)) {
+            throw std::runtime_error("probe produced non-finite output");
+        }
+        result.output.push_back(value);
+        result.max_abs_err = std::max(result.max_abs_err, std::fabs(value - expected));
+    }
+    return result;
+}
+} // namespace gemma4

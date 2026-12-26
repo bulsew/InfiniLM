@@ -1,0 +1,65 @@
+diff --git a/src/torch/ops/pad/pad.h b/src/torch/ops/pad/pad.h
+new file mode 100644
+--- /dev/null
++++ b/src/torch/ops/pad/pad.h
+@@ -0,0 +1,26 @@
++#ifndef INFINI_OPS_TORCH_PAD_H_
++#define INFINI_OPS_TORCH_PAD_H_
++
++#include "base/pad.h"
++
++namespace infini::ops {
++
++template <Device::Type kDev>
++class Operator<Pad, kDev, 8> : public Pad {
++ public:
++  using Pad::Pad;
++
++  static bool supports(const Tensor input, const std::vector<int64_t> pad,
++                       const std::string mode, const std::optional<double> value,
++                       const Tensor out) {
++    return mode == "constant" && input.device().type() == kDev &&
++           out.device() == input.device() && out.dtype() == input.dtype();
++  }
++
++  void operator()(const Tensor input, const std::vector<int64_t> pad,
++                  const std::string mode, const std::optional<double> value,
++                  Tensor out) const override;
++};
++
++}  // namespace infini::ops
++#endif
+diff --git a/src/torch/ops/pad/pad.cc b/src/torch/ops/pad/pad.cc
+new file mode 100644
+--- /dev/null
++++ b/src/torch/ops/pad/pad.cc
+@@ -0,0 +1,29 @@
++#include "torch/ops/pad/pad.h"
++
++#include <ATen/ops/constant_pad_nd.h>
++
++#include "torch/instantiate.h"
++#include "torch/stream_guard.h"
++#include "torch/tensor_.h"
++
++namespace infini::ops {
++
++template <Device::Type kDev>
++void Operator<Pad, kDev, 8>::operator()(
++    const Tensor input, const std::vector<int64_t> pad, const std::string mode,
++    const std::optional<double> value, Tensor out) const {
++  if (mode != "constant") {
++    throw std::invalid_argument("ATen Pad slot 8 only supports constant padding");
++  }
++  const int device_index = input.device().index();
++  const TorchStreamGuard<kDev> guard{stream_, device_index};
++  auto at_input = ToAtenTensor<kDev>(const_cast<void*>(input.data()),
++      input.shape(), input.strides(), input.dtype(), device_index);
++  auto at_out = ToAtenTensor<kDev>(out.data(), out.shape(), out.strides(),
++      out.dtype(), device_index);
++  at::constant_pad_nd_out(at_out, at_input, pad, value.value_or(0.0));
++}
++
++INFINI_OPS_INSTANTIATE_TORCH_OPERATOR(Pad, 8)
++
++}  // namespace infini::ops

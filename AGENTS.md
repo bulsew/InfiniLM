@@ -1,6 +1,6 @@
 ## 【工作日志输出规范（从本步起，每完成一个 Step 必须严格执行）】
 
-每完成一个步骤（如 Step 0.0、Step 1.1、Step 1.2 等），在结束本轮回复前，你必须按照下方固定模板输出一份完整、工整的工作日志，并同步将其保存为 `worklogs/Step_<编号>.md`（连同本步代码改动一并提交到 `origin feat/gemma4-metax`）。
+每完成一个步骤（如 Step 0.0、Step 1.1、Step 1.2 等），在结束本轮回复前，你必须按照下方固定模板输出一份完整、工整的工作日志，所有步骤统一按先后顺序追加写入同一个文件 `worklogs/WORKLOG.md`，步骤之间用 `---` 分隔。文件顶部维护简洁的“步骤总览目录表（Step 编号 / 状态 / 对应提交）”。禁止再为每个步骤新建独立的 `Step_X.Y.md` 文件。每完成一个 Step，必须将更新后的 `worklogs/WORKLOG.md` 连同本步源码一起 `git commit` 并 `git push origin feat/gemma4-metax`。
 
 写作硬性要求：
 
