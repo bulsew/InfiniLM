@@ -6,6 +6,7 @@
 | --- | --- | --- |
 | Step 0.0 | 已完成 | aadccae |
 | Step 1.1 | 已完成 | c58724c |
+| Step 1.1-R1 | 已完成 | 恢复记录提交后回填 |
 
 ---
 
@@ -641,3 +642,199 @@ HPCC/Mars 分支未执行，当前设备没有对应 SDK。没有故意制造设
 
 - **已就绪的输出物**：ABI=1 的三库安装、已安装 InfiniLM、双栈兼容头、受检错误宏、.maca 规则、硬件探针和累计日志。恢复入口仍为 cd /data/InfiniLM && source scripts/gemma4/env_setup.sh。Python 接口为 infinilm.gemma4_check_hardware_probe(n=4097, block_dim=256)。
 - **下一步计划**：Step 1.2 尚未执行。进入下一步前加载恢复脚本，确认三库路径与 ABI，并依据正式 Step 1.2 任务继续实现。当前已验证基础编译、探针和 Pad 兼容能力，尚未执行 Gemma 4 模型推理。
+
+---
+
+# **工作日志：Step 1.1-R1 — 新容器恢复至 Step 1.1**
+
+## **1. 基本信息**
+
+| 字段 | 内容 |
+| ---- | -------------------------------------- |
+| 所属阶段 | Phase 1（Step 1.1 恢复记录，不推进里程碑） |
+| 执行状态 | 已完成 |
+| 运行环境 | 2026-12-28 UTC / x86_64 / MetaX C550 / MACA 3.10.2.6 / mxcc 1.0.0 / Python 3.12.11 / PyTorch 2.10.0+metax3.10.2.6 / ABI=1 |
+| 前置依赖 | Step 0.0、Step 1.1 的源码和累计日志已保存在 GitHub，恢复基线为 71ef99fadb24c927828634f89eb19b981ad2d70d |
+
+## **2. 这一步干了什么（目标与结果摘要）**
+
+- 旧容器销毁后，新容器的 /data 为空，重新取得开发分支和 8 个固定版本子模块。
+- 重建独立 Python 环境、CMake 和 Xmake，沿用镜像内沐曦 PyTorch，恢复三套底层库和 InfiniLM 安装。
+- 从魔搭重新下载 gemma-4-E2B-it，校验文件大小、SHA-256、配置和全部 BF16 张量。
+- 在新 C550 上重跑 Step 1.1 的硬件、计算、错误拦截、动态库路径和显存门禁，并验证 Pad 兼容路径。
+- 只在累计日志追加本次恢复记录，功能源码和固定版本子模块不变。若只拉源码而不重建，导入时会缺少 _infinilm 扩展或 InfiniCore 动态库。
+
+## **3. 具体怎么干的（按执行顺序逐项记录）**
+
+### **3.1 新容器检查与认证恢复**
+
+- **目的**：确认镜像、设备和数据盘状态。SSH 是远程登录和向 GitHub 认证的协议。
+- **执行命令**：
+
+```bash
+uname -m
+ls -l /.dockerenv
+cat /proc/1/cgroup
+mx-smi
+cat /opt/maca/Version.txt
+df -h / /root /data
+ls -la /data
+ssh -T -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=yes git@github.com
+ssh-keygen -q -t ed25519 -N '' -C 'bulsew-metax-c550-restore-20261228' -f /root/.ssh/id_ed25519
+```
+
+- **涉及文件与改动说明**：初始恢复脚本和仓库尚不存在，先用镜像 Python 检查环境。/root/.ssh/ 中新建本容器密钥和 known_hosts。私钥未写入项目或日志。
+- **关键参数与决策依据**：容器标记存在，cgroup 为 0::/。新设备 PCI 地址为 0000:aa:00.0，显存基线 860/65536 MiB，无 GPU 进程。/data 来自 /dev/loop34，容量 196G，可用 186G。用户添加新公钥后返回 Hi bulsew! You've successfully authenticated。GitHub ED25519 主机指纹已与官方 API 核对。
+
+### **3.2 恢复仓库、固定依赖和 Python 工具**
+
+- **目的**：取得已验收源码并复用原有 PyTorch。venv 是 Python 提供的独立包环境。
+- **执行命令**：
+
+```bash
+git clone --depth 1 --branch feat/gemma4-metax --single-branch git@github.com:bulsew/InfiniLM.git /data/InfiniLM
+git -C /data/InfiniLM remote add upstream https://github.com/InfiniTensor/InfiniLM.git
+git -C /data/InfiniLM config user.name bulsew
+git -C /data/InfiniLM config user.email 981518587@qq.com
+python3 -m venv --system-site-packages /data/.venvs/gemma4
+source /data/.venvs/gemma4/bin/activate
+python3 -m pip install modelscope pybind11 'cmake>=3.28,<4' janus xxhash --disable-pip-version-check --progress-bar off
+bash /data/.restore/submodules.sh
+```
+
+submodules.sh 根据每个父仓库的 .gitmodules 读取路径、地址和固定提交，逐级执行以下实际操作。GitHub 的下载地址在本地拉取时改用 SSH，跟踪文件保持原样。
+
+```bash
+git init -q "$repo/$path"
+git -C "$repo/$path" remote add origin "$url"
+git -C "$repo/$path" fetch --depth=1 origin "$sha"
+git -C "$repo/$path" checkout --detach "$sha"
+git submodule init
+git submodule foreach --recursive 'git submodule init'
+git submodule absorbgitdirs
+git submodule sync --recursive
+git submodule status --recursive
+git submodule foreach --recursive 'test "$(git rev-parse HEAD)" = "$sha1"'
+```
+
+- **涉及文件与改动说明**：/data/InfiniLM 恢复分支 feat/gemma4-metax，origin 为个人 SSH 地址，upstream 为官方 HTTPS 地址。/data/.venvs/gemma4 重建工具包。/data/.restore 保存恢复过程的脚本和日志，不提交。
+- **关键参数与决策依据**：恢复基线为 71ef99f，子模块仍为 InfiniCore 73955cc、InfiniRT d648fe2、InfiniOps 664ad7a、InfiniCCL 41d3cd0、.ci b45d360、ops-transformer e1e99f4、json 5ed0709、spdlog 88a0e07。浅拉取保留指定提交的完整源码，未恢复无关历史。Python 包为 modelscope 1.40.3、pybind11 3.1.0、CMake 3.31.10、janus 2.1.1、xxhash 4.1.0。PyTorch 原样保留。
+
+### **3.3 恢复 Xmake 和三库构建**
+
+- **目的**：从源码重建本地编译工具，并安装原有项目库。
+- **执行命令**：
+
+```bash
+source /data/.venvs/gemma4/bin/activate
+cd /data/.restore
+sha256sum xmake-v3.1.3.tar.gz
+tar xzf xmake-v3.1.3.tar.gz
+cd xmake-3.1.3
+./configure --prefix=/data/.venvs/gemma4
+make -j4
+make install
+
+cd /data/InfiniLM
+source scripts/gemma4/env_setup.sh
+cmake -S third_party/json -B build/restore-20261228/json -G Ninja -DJSON_BuildTests=OFF -DJSON_Install=ON -DCMAKE_INSTALL_PREFIX=/data/.infini
+cmake --install build/restore-20261228/json
+bash scripts/gemma4/build_infinicore.sh
+bash scripts/gemma4/build_infinilm.sh
+```
+
+- **涉及文件与改动说明**：原有构建脚本未修改。官方 Xmake 发布包由工作机下载后通过 SFTP 传入，SFTP 是 SSH 连接内的文件传输接口。从已固定的 third_party/json 安装 3.12.0 头文件和 CMake 配置，避免构建时访问不可用的 GitHub HTTPS 下载。InfiniCore 安装到 /data/.infini，InfiniLM 安装到项目 Python 环境。
+- **关键参数与决策依据**：Xmake 包为 3,390,889 字节，SHA-256 为 b995cc16378bc826661537e1caed2d5b9c25d10581370e80086670b85d6b71ed，与官方发布元数据一致。Xmake 版本为 3.1.3+20261228，日期来自本次源码编译。三个底层库、Xmake 和 mxcc 编译继续统一 ABI=1。原脚本使用 --no-build-isolation --no-deps 安装 InfiniLM，没有安装其他 PyTorch。
+
+### **3.4 模型重新下载与完整校验**
+
+- **目的**：恢复原有 E2B 权重并验证下载内容。
+- **执行命令**：
+
+```bash
+cd /data/InfiniLM
+source scripts/gemma4/env_setup.sh
+modelscope download --model google/gemma-4-E2B-it --local_dir /data/models/gemma-4-E2B-it
+python3 -u /data/.restore/verify_model.py
+```
+
+- **涉及文件与改动说明**：/data/models/gemma-4-E2B-it 重新下载 10 个模型文件。verify_model.py 对照魔搭完整文件清单检查每个文件的字节数与摘要，解析配置，通过 safetensors 文件头检查张量数据类型和文件完整性。SHA-256 是用于核对文件内容的摘要算法。
+- **关键参数与决策依据**：model_type=gemma4、dtype=bfloat16、没有量化配置。权重 10,246,621,918 字节，即 9.54291 GiB，2011 个张量全部 BF16，无零字节或 incomplete 文件。权重 SHA-256 仍为 2db5482b20d746879bb3ef79b5203e9075a2e2b98f54ec7c2f281c1477ddc550，终端输出 MODEL_OK。
+
+### **3.5 新容器验收与恢复日志备份**
+
+- **目的**：确认恢复到可执行的 Step 1.1 状态，并保存本次恢复结果。
+- **执行命令**：
+
+```bash
+cd /data/InfiniLM
+source scripts/gemma4/env_setup.sh
+bash scripts/gemma4/validate_step1_1.sh
+git status -sb
+git -C third_party/InfiniCore status --porcelain
+git diff --check
+git add worklogs/WORKLOG.md
+git commit -m "docs(worklog): record Step 1.1 recovery on replacement container"
+git push origin feat/gemma4-metax
+git rev-parse HEAD
+git ls-remote origin refs/heads/feat/gemma4-metax
+```
+
+- **涉及文件与改动说明**：只在 worklogs/WORKLOG.md 追加 Step 1.1-R1，顶部总览表增加恢复记录。历史 Step 0.0 和 Step 1.1 正文保持不变。恢复前累计日志 SHA-256 为 4e395f0089104860528bbf05cb5a94b22979e65bac6bea4d12fb4820270f43fa。
+- **关键参数与决策依据**：恢复记录不代表进入 Step 1.2。验收通过后提交，随后单独回填目录表中的实际记录提交号。
+
+## **4. 文件变更清单**
+
+| 文件路径 | 操作类型（新建/修改/删除） | 作用说明 |
+| ----- | -------------- | ---- |
+| worklogs/WORKLOG.md | 修改 | 追加恢复记录和总览表，历史正文保留 |
+| /data/InfiniLM | 新建 | 从 GitHub 恢复开发分支和固定子模块 |
+| /data/.venvs/gemma4 | 新建 | Python 环境、CMake、Xmake 和依赖 |
+| /data/.infini | 新建 | InfiniRT、InfiniOps、InfiniCCL 动态库和头文件 |
+| /data/models/gemma-4-E2B-it | 新建 | 10 个原版模型文件 |
+| /data/.restore、build/restore-20261228 | 新建 | 恢复脚本、构建输出、下载校验和验收记录，未提交 |
+
+## **5. 验收测试与定量门禁核对**
+
+- **验证命令**：
+
+```bash
+cd /data/InfiniLM
+source scripts/gemma4/env_setup.sh
+bash scripts/gemma4/validate_step1_1.sh
+python3 -m pip check
+cat build/gemma4-step1.1/acceptance.json
+git submodule status --recursive
+df -h /data
+```
+
+- **门禁核对表**：
+
+| 序号 | 验收项 | 目标标准 | 实测结果（附关键原始输出） | 结论 |
+| -- | --- | ---- | ------------- | ----------- |
+| 1 | 动态库纯净性 | 三库 100% 来自 /data/.infini/lib/ | libinfinirt.so、libinfiniops.so、libinfiniccl.so 全部符合 | PASS |
+| 2 | 硬件参数 | wavefront=64，显存≥64000 MiB | MetaX C550，wavefront_size=64，total_vram_mib=65120 | PASS |
+| 3 | 计算及非法发射 | max_abs_err=0，调试关闭也能拦截 | n=1/257/4097 均为 0.0，block_dim=4096 在 0.000745 秒内抛出 [Gemma4 Kernel Launch Error] | PASS |
+| 4 | 显存退出归零 | 相对基线偏差≤2 MiB | baseline=860 MiB，after_exit=860 MiB，delta=0 MiB | PASS |
+| 5 | 依赖和 ABI | 原 PyTorch、全部 ABI=1 | torch 2.10.0+metax3.10.2.6；InfiniRT/InfiniOps/InfiniCCL 为 3/26/28 条编译记录，ABI1_missing 均为 0；No broken requirements found. | PASS |
+| 6 | Pad 兼容 | CPU、MetaX 数值正确 | CPU Pad shape=3x4 fill=-2 max_abs_err=0，MetaX 同结果 | PASS |
+| 7 | 模型 | 官方原版，全部文件一致 | manifest 10，10246621918 字节，9.54291 GiB，BF16 2011，MODEL_OK | PASS |
+| 8 | 固定源码 | 子模块完整且工作区干净 | 8 个子模块匹配原提交，验收后 git status 无改动 | PASS |
+| 9 | 存储余量 | ≥100 GB 可用 | /dev/loop34 总计196G，使用11G，可用176G | PASS |
+
+HPCC/Mars 分支及设备执行错误的故障注入未执行，与原 Step 1.1 验收范围一致。Gemma 4 模型推理未执行。
+
+## **6. 遇到的问题与解决记录**
+
+- **报错现象**：新容器没有仓库、模型、项目环境或 GitHub 密钥。
+- **直接原因**：更换为新的容器实例，新实例挂载的新数据盘为空。
+- **处理方法**：从已推送的开发分支恢复源码、累计日志，重新下载模型和编译。新公钥经用户添加到 GitHub 后认证通过。
+
+- **报错现象**：GitHub HTTPS 克隆和 Xmake 发布包请求出现连接超时，工作机 Git HTTPS 请求也被重置。
+- **直接原因**：本次环境中 github.com:443 连接不稳定，具体网络端原因未确认。
+- **处理方法**：GitHub 源码及子模块使用 SSH，Xmake 官方包通过工作机下载并核对官方摘要后传入。JSON 依赖使用仓库内已固定源码安装。模型仍从魔搭下载。
+
+## **7. 下一步衔接**
+
+- **已就绪的输出物**：新容器中的开发分支、8 个固定子模块、完整模型、ABI=1 的库和已安装 InfiniLM，均恢复至原 Step 1.1 能力。入口保持 cd /data/InfiniLM && source scripts/gemma4/env_setup.sh。
+- **下一步计划**：等待正式 Step 1.2 任务。当前恢复完成不表示模型推理已经实现或验证。
