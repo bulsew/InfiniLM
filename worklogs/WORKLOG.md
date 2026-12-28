@@ -10,7 +10,7 @@
 | Step 1.2 | 已完成 | 9f52a48 |
 | Step 2.1 | 已完成 | 5759b64 |
 | Step 2.2 | 已完成 | 7e36b60 |
-| Step 3.1 | 已完成 | 待回填源码提交 |
+| Step 3.1 | 已完成 | 5f3b9ef |
 
 ---
 
@@ -1732,7 +1732,7 @@ No broken requirements found.
   ```
 
 - **涉及文件与改动说明**：`worklogs/WORKLOG.md`追加本节并更新目录表，保留原日志。既有`.gitignore`已放行`scripts/gemma4/*.sh`和`worklogs/*.md`，`AGENTS.md`规范继续生效，无需修改。
-- **关键参数与决策依据**：只暂存8个明确文件，不含build、动态库、artifacts或下载配置目录。源码提交后用独立文档提交回填目录表，交付时验证最终本地和远程HEAD一致。
+- **关键参数与决策依据**：只暂存8个明确文件，不含build、动态库、artifacts或下载配置目录。源码提交`5f3b9ef96a8b94ec80765bf2d302c347ceb8afda`已推送，首次推送后本地与远程一致；目录表另用文档提交回填`5f3b9ef`，最终HEAD一致性在交付时给出。
 
 ## **4. 文件变更清单**
 
