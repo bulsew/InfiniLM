@@ -14,7 +14,7 @@ cleanup_gemma4_patches() {
     done
 }
 trap cleanup_gemma4_patches EXIT
-for name in infiniops-aten-constant-pad.patch infiniops-optional-api.patch; do
+for name in infiniops-aten-constant-pad.patch infiniops-optional-api.patch infiniops-local-fixes.patch; do
     patch_file="$PWD/scripts/gemma4/patches/$name"
     if git -C "$ops_source" apply --reverse --check "$patch_file" 2>/dev/null; then
         continue

@@ -8,6 +8,7 @@
 | Step 1.1 | 已完成 | c58724c |
 | Step 1.1-R1 | 已完成 | 3a04c0f |
 | Step 1.2 | 已完成 | 9f52a48 |
+| Step 2.1 | 已完成 | 待回填源码提交 |
 
 ---
 
@@ -1150,3 +1151,192 @@ No broken requirements found.
 
 - **已就绪的输出物**：三个可提交评测索引、完整确定性生成器、六类公式断言、通用头部审计、E2B逐层Golden和两轮suite。远端正式结果目录为 `/data/InfiniLM/artifacts/gemma4_golden/E2B/`，重复验证目录为 `E2B_repeat/`。原Step 1.1能力和模型原始文件保持不变。
 - **下一步计划**：Step 1.3尚未执行。下一步实现应先复用本步公式与Golden比较，特别保持BF16舍入、全局RoPE非连续旋转区域、PLE缩放和共享KV复用顺序。E4B/31B/26B-A4B尚未下载或运行。
+
+---
+
+# **工作日志：Step 2.1 — InfiniOps MetaX 后端检查与本地根治补丁**
+
+## **1. 基本信息**
+
+| 字段 | 内容 |
+| ---- | -------------------------------------- |
+| 所属阶段 | Phase 2（对应里程碑 M8）；Phase 1（M0）已在 Step 1.2 完成，无 Step 1.3 |
+| 执行状态 | 已完成 |
+| 运行环境 | x86_64 / MetaX C550，管理工具报告 65536 MiB，运行时可见 65120 MiB，Wavefront=64 / MACA 3.10.2.6 / mxcc 1.0.0，使用 `-x maca` / Python 3.12.11 / PyTorch 2.10.0+metax3.10.2.6 / ABI=1 |
+| 前置依赖 | Step 1.2（确认已满足）；源码提交 9f52a48，目录表回填 81602f3；InfiniOps 固定提交 664ad7a9c3d7d87b364741cc1dae1d823b6f1ed1 |
+
+## **2. 这一步干了什么（目标与结果摘要）**
+
+- InfiniOps 是提供张量算子实现和设备分发的动态库。Softmax 是计算归一化指数的算子。本步实查其 MetaX 后端，确认 Softmax 中间指数值被提前写成 BF16、全负无穷行产生 NaN，以及 Cast 缺少 MetaX 注册这三项实际问题。BF16 是 16 位浮点格式，FP32 是 32 位浮点格式。
+- 修复 Softmax，使求最大值、指数、求和和归一化都使用 FP32；256 线程块使用共享内存树状规约，并使全掩码行输出零。没有发现原代码显式写死 Wavefront=32；原规约使用 CUB，即设备端块规约模板库。
+- GEMM 是通用矩阵乘法算子。现有 BF16/F16 路径已经使用 `MCBLAS_COMPUTE_32F` 和 4 字节 float 标量，未修改其实现；高维和批量矩阵乘法在修复前后均通过。
+- 补齐 MetaX 设备端 Cast 类型转换注册，覆盖所需浮点和整数转换，生成独立补丁并接入自动构建与退出还原机制。实际调用安装库完成五项验收，显存 860→860 MiB。
+- 若不修复，后续注意力中全掩码行会产生 NaN，调用 MetaX Cast 会报 `requested operator implementation is not active`。本步未执行完整模型推理，也未验证无 SDK 的 HPCC/Mars 后端。
+
+## **3. 具体怎么干的（按执行顺序逐项记录）**
+
+### **3.1 复核环境、真实源码与接口**
+
+- **目的**：确定固定源码、实际安装库和可调用接口，保护原有定制 PyTorch。
+- **执行命令**：以下各组命令均先加载环境；源码检查还直接读取了下述路径。
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  git rev-parse HEAD
+  git -C third_party/InfiniCore/submodules/InfiniOps rev-parse HEAD
+  python3 -c 'import torch; print("torch="+torch.__version__); print("ABI="+str(int(torch._C._GLIBCXX_USE_CXX11_ABI)))'
+  cat third_party/InfiniCore/submodules/InfiniOps/src/native/cuda/metax/caster.cuh
+  mx-smi > build/gemma4-step2.1/baseline-smi.log
+  ```
+
+- **涉及文件与改动说明**：检查 `src/native/cuda/metax/ops/softmax/kernel.h`、`src/native/cuda/ops/softmax/kernel.h`、`src/native/cuda/ops/softmax_infinilm/kernel.cuh`；Softmax 的 MetaX 实现复用公共 CUDA 模板。检查 `src/native/cuda/metax/blas_utils.h`、`src/native/cuda/metax/blas.h`、`src/native/cuda/ops/gemm/blas.h` 和 `src/base/gemm.h`；Linear 复用 GEMM，Matmul 自有内核已用 FP32 求和。检查 `src/native/cuda/ops/cast/` 和 MetaX 算子注册目录；修复前 MetaX Cast 实现槽数量为 0。
+- **关键参数与决策依据**：起始主仓提交 `81602f3c9546ee67d9c9d67672794461ceb41656`；实测 `torch=2.10.0+metax3.10.2.6`、`ABI=1`。ABI 是编译单元间二进制接口约定，本步桥接和库构建统一使用 `-D_GLIBCXX_USE_CXX11_ABI=1`。安装前缀保持 `/data/.infini`，没有安装或替换 PyTorch。
+
+### **3.2 运行修复前基线并保留原库**
+
+- **目的**：记录原版实际错误，避免将原本合格的 GEMM 描述为修复成果。
+- **执行命令**：基线使用测试程序的 `--baseline` 模式，该模式记录失败项而不将已知缺陷作为进程失败；后续正式验收不带此参数。
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  bash scripts/gemma4/build_step2_1_bridge.sh
+  env LD_PRELOAD="$PWD/build/gemma4-step2.1/libstep21_copy_guard.so${LD_PRELOAD:+:$LD_PRELOAD}" \
+      python3 -u tests/gemma4/test_step2_1_infiniops_fixes.py --baseline \
+      --output-json build/gemma4-step2.1/before-complete.json \
+      > build/gemma4-step2.1/before-complete.log 2>&1
+  sha256sum build/gemma4-step2.1/libinfiniops.before.so /data/.infini/lib/libinfiniops.so
+  ```
+
+- **涉及文件与改动说明**：原库保留在忽略目录 `build/gemma4-step2.1/libinfiniops.before.so`；原始结果保留在 `before-complete.json` 和 `before-complete.log`。`build/` 是本机构建与测试输出目录，不提交 Git。
+- **关键参数与决策依据**：固定随机种子 `20260404`，禁用 TF32，参考值通过 PyTorch FP32 计算。Softmax 两组非全掩码输入原本就有 `max_abs=0`、`max_bf16_ulp=0`，但全掩码行分别出现 2048、4096 个 NaN。高维 GEMM 原始 `cos_sim=0.9999999958551871`、`max_abs=0.015625`、平均有符号误差 `4.6434035283482444e-08`。原始注意力 `cos_sim=0.999995843672166`、`max_abs=8.337665349245071e-05`。Cast 原始错误为 `requested operator implementation is not active`。原库 SHA-256 校验值为 `37ff7975e9abd37ea43fffc58e2ec2f3596ee890857a3b8d43b6603d0e32f6c0`。
+
+### **3.3 生成补丁并重新编译安装**
+
+- **目的**：修复实际缺陷，并使子模块固定提交和干净工作区保持可恢复。
+- **执行命令**：补丁先通过本机辅助脚本生成并还原临时源码改动，随后由正式构建入口应用。
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  python3 build/gemma4-step2.1/prepare_patch.py
+  bash scripts/gemma4/build_infinicore.sh > build/gemma4-step2.1/build.log 2>&1
+  git -C third_party/InfiniCore status --short
+  sha256sum build/gemma4-step2.1/libinfiniops.before.so /data/.infini/lib/libinfiniops.so
+  nm -D -C /data/.infini/lib/libinfiniops.so | grep -E 'OperatorFactory<infini::ops::(Cast|Softmax|Gemm)>::Call'
+  ```
+
+- **涉及文件与改动说明**：`scripts/gemma4/patches/infiniops-local-fixes.patch` 包含六个上游源码路径的改动：
+  - `src/native/cuda/ops/softmax/kernel.h`：MetaX 固定 256 线程。
+  - `src/native/cuda/ops/softmax_infinilm/kernel.cuh`：MetaX 分支使用 `__shared__ float partial[block_size]` 和逐级折半规约，每级同步；指数值不再提前写回 BF16；`!isfinite(row_max)` 时整行写零；最后输出采用 RNE，即最近值且中点取偶数的舍入规则。
+  - `src/native/cuda/metax/caster.cuh`：浮点转 BF16 显式调用 `__float2bfloat16_rn`，INT64 转 BF16 使用 `__ll2bfloat16_rn`，避免先转 FP32 导致二次舍入；原有 INT32 原生转换保留。
+  - `src/native/cuda/ops/cast/kernel.h`：只为 MetaX 增加 INT32/INT64 输入分发和正确的 4/8 字节宽度；每次最多 4096 个线程块。
+  - `src/native/cuda/ops/cast/kernel.cuh`：使用 Grid-Stride 循环，即每个线程按整个网格的线程数递增处理索引，同时保留非连续布局支持。
+  - `src/native/cuda/metax/ops/cast/kernel.h`：新建 MetaX `Operator<Cast,...>` 注册头，复用设备端转换内核，启用非连续布局。
+  - `scripts/gemma4/build_infinicore.sh`：按 constant-pad、optional-api、local-fixes 顺序应用三个补丁；依次构建安装 InfiniRT、InfiniOps、InfiniCCL，退出时逆序还原本次应用的补丁。
+- **关键参数与决策依据**：GEMM 的 `GetComputeType` 已返回 `MCBLAS_COMPUTE_32F`，`alpha_value`、`beta_value` 已是 float；现有 SDK 调用是 `mcblasGemmStridedBatchedEx` 适配器，未发现需另改的直接 `mcblasGemmEx` 路径。构建成功，新库校验值为 `cb73d98b82dafc15bec4406fd8ca10d5c8dde3cbd607b7b885e924488c920c37`。子模块状态输出为空。`nm` 实测导出 `OperatorFactory<Cast>::Call`、`OperatorFactory<Softmax>::Call`、`OperatorFactory<Gemm>::Call`。
+
+### **3.4 建立真实动态库调用测试并执行全部门禁**
+
+- **目的**：验证安装库中的 MetaX 实现、数据精度、设备端执行、动态库路径和进程退出后的显存。
+- **执行命令**：
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  bash scripts/gemma4/validate_step2_1.sh > build/gemma4-step2.1/validation.log 2>&1
+  cat build/gemma4-step2.1/acceptance.json
+  tail -60 build/gemma4-step2.1/validation.log
+  git submodule foreach --recursive 'test -z "$(git status --porcelain)"'
+  ```
+
+- **涉及文件与改动说明**：`tests/gemma4/infiniops_test_bridge.cpp` 是测试用 C 参数传输接口，其内部调用已安装 InfiniOps 的公共 C++ 接口；不编入算子实现。当前版本 ABI 实际为 `Operator<...>::Call` 和生成的 `OperatorFactory`，旧 `infiniopCreateSoftmaxDescriptor` 等 C 接口没有从现用库导出，因此未虚构旧接口。桥接强制 `kMetax` 和原生实现槽 0，接收真实 GPU 指针及 PyTorch 当前流。`tests/gemma4/metax_copy_guard.cpp` 拦截 Cast 调用期间的 `mcMemcpy`、`mcMemcpyAsync`，统计设备回主机拷贝；参考值比较在该监视窗口外。`scripts/gemma4/build_step2_1_bridge.sh` 使用 g++、C++17、ABI=1 构建桥接和监视库，并链接 `/data/.infini/lib`。`tests/gemma4/test_step2_1_infiniops_fixes.py` 执行实际算子测试。`scripts/gemma4/validate_step2_1.sh` 汇总算子测试、完整 Step 1.1 回归、递归子模块状态及显存；没有历史基线文件时使用本轮启动前基线，使新检出仓库也能重跑。
+- **关键参数与决策依据**：Softmax 使用 `[32,2048]`、`[16,4096]`；每行一个 12，其余 8，最后一行全负无穷。注意力 `S=2048,D=64`，三个阶段都调用安装库。高维 GEMM 使用 `[128,5376]×[5376,5376]`，另测 BF16/F16 批量 GEMM 的 `alpha=.75,beta=0`。Cast 覆盖十组转换，其中大向量为 1,100,003 元素，另测转置布局；整数参考包含 BF16 中点附近的大 INT64，使用精确整数舍入参考。正式测试完成 20 次 MetaX 算子调用，Cast 实现槽为 1，设备回主机拷贝计数为 0；1 次主机到设备拷贝为非连续布局元数据。完整回归入口已重建其运行时和 Pad 测试目标；未另行执行不必要的 InfiniLM Python 包重装。
+
+### **3.5 追加工作日志并提交备份**
+
+- **目的**：把补丁、验收代码和本步真实结果一起保存到个人分支。
+- **执行命令**：
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  git diff --check
+  git check-ignore --no-index -v scripts/gemma4/validate_step2_1.sh scripts/gemma4/build_step2_1_bridge.sh worklogs/WORKLOG.md
+  git status --short
+  git add scripts/gemma4/build_infinicore.sh scripts/gemma4/build_step2_1_bridge.sh scripts/gemma4/validate_step2_1.sh scripts/gemma4/patches/infiniops-local-fixes.patch tests/gemma4/infiniops_test_bridge.cpp tests/gemma4/metax_copy_guard.cpp tests/gemma4/test_step2_1_infiniops_fixes.py worklogs/WORKLOG.md
+  git diff --cached --name-only
+  git commit -m "fix(gemma4): repair MetaX softmax and enable device cast"
+  git push origin feat/gemma4-metax
+  git rev-parse HEAD
+  git ls-remote origin refs/heads/feat/gemma4-metax
+  ```
+
+- **涉及文件与改动说明**：`worklogs/WORKLOG.md` 追加本节，保留既有历史原文并更新顶部目录。现有 `.gitignore` 第 62 行 `!/scripts/gemma4/*.sh` 和第 60 行 `!/worklogs/*.md` 已放行脚本与日志，因此无需改动。`AGENTS.md` 的单文件规范继续有效，无需重写。
+- **关键参数与决策依据**：只暂存明确列出的八个文件，不提交 `build/`、动态库或 `artifacts/`。对应源码提交将在提交后回填到目录表，并以独立文档提交推送；最终提交一致性在交付时给出。
+
+## **4. 文件变更清单**
+
+| 文件路径 | 操作类型（新建/修改/删除） | 作用说明 |
+| ----- | -------------- | ---- |
+| `scripts/gemma4/patches/infiniops-local-fixes.patch` | 新建 | Softmax、MetaX Cast 和转换舍入修复 |
+| `scripts/gemma4/build_infinicore.sh` | 修改 | 自动应用第三个本地补丁并在退出时还原 |
+| `scripts/gemma4/build_step2_1_bridge.sh` | 新建 | 编译真实安装库桥接和拷贝监视库 |
+| `scripts/gemma4/validate_step2_1.sh` | 新建 | 统一执行五项门禁并输出 JSON 结果 |
+| `tests/gemma4/infiniops_test_bridge.cpp` | 新建 | 经当前公共 ABI 调用 MetaX Softmax、GEMM、Cast |
+| `tests/gemma4/metax_copy_guard.cpp` | 新建 | 监视 Cast 执行期间的数据拷贝 |
+| `tests/gemma4/test_step2_1_infiniops_fixes.py` | 新建 | 真实 GPU 算子和精度测试 |
+| `worklogs/WORKLOG.md` | 修改 | 追加完整日志并更新步骤目录 |
+
+## **5. 验收测试与定量门禁核对**
+
+- **验证命令**：
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  bash scripts/gemma4/validate_step2_1.sh > build/gemma4-step2.1/validation.log 2>&1
+  cat build/gemma4-step2.1/acceptance.json
+  ```
+
+- **门禁核对表**：
+
+| 序号 | 验收项 | 目标标准 | 实测结果（附关键原始输出） | 结论 |
+| -- | --- | ---- | ------------- | ----------- |
+| 1 | 长序列 Softmax、防 NaN 与组合注意力 | Softmax cos>0.99999、至多1 BF16 ULP，全掩码全零有限；注意力 cos>0.99998 | 两形状修复前掩码 NaN 数 2048/4096，修复后均 0，masked_nonzero=0；非掩码前后 max_abs=0、max_bf16_ulp=0。修复后 cos 原始值 1.0000000000000018 / 0.9999999999999982；浮点计算可有约1e-15偏差。注意力 cos 0.999995843672166→0.9999968967663585，max_abs 8.337665349245071e-05→6.241537630558014e-05 | PASS |
+| 2 | 高维 GEMM FP32 累加 | cos>0.99999，结果有限 | 修复前后均 cos=0.9999999958551871，max_abs=0.015625，mean_signed_error=4.6434035283482444e-08，finite=true；批量 BF16/F16 max_abs=0；源码确认 compute32F、float alpha/beta | PASS |
+| 3 | 设备端 Cast | BF16 往返逐比特相同，其他指定转换正确，无CPU回退 | 原始 MetaX 槽0且调用失败；修复后槽1，十组 exact=true、max_abs=0；roundtrip bitwise_equal=true、max_abs=0；cast_copy_guard active=true、device_to_host=0，host_to_device_metadata=1 | PASS |
+| 4 | Step 1.1 回归与子模块纯净 | 全部回归通过，三库来自安装前缀，递归子模块干净 | `STEP_1_1_ALL_GATES_PASS`；三库路径全部为 `/data/.infini/lib/`；wavefront=64、total_vram_mib=65120、ABI=1；n=1/257/4097误差0，非法launch抛出规定异常；CPU/MetaX Pad误差0；递归状态检查成功 | PASS |
+| 5 | 显存归零 | 退出后与基线差≤2 MiB | baseline_mib=860，after_exit_mib=860，delta_mib=0；`no process found` | PASS |
+
+统一脚本最终原始标记：`STEP_2_1_ALL_5_GATES_PASS`。原始记录在 `build/gemma4-step2.1/{before-complete.json,after.json,acceptance.json,build.log,validation.log,step1_1-regression.log}`；这些构建输出不纳入 Git。
+
+## **6. 遇到的问题与解决记录**
+
+- **报错现象**：原始 Softmax 全负无穷行分别有 2048/4096 个 NaN。
+- **直接原因**：原实现最大值初始为 `-FLT_MAX`，全负无穷行指数全零后归一化出现 0/0；同时一般路径会将指数提前舍入为 BF16。
+- **处理方法**：FP32 计算和显式共享内存规约，非有限最大值行写零；两组掩码行 NaN 计数均降至0。
+
+- **报错现象**：原始 Cast 报 `requested operator implementation is not active`。
+- **直接原因**：MetaX 未注册原生 Cast，当前分发器没有可用实现。
+- **处理方法**：新增 MetaX 注册头、扩展整数输入分发和直接 INT64→BF16 转换；十组测试及逐比特往返通过。
+
+- **报错现象**：初版批量 GEMM 测试传入可选 C 张量时触发 `EffectiveBeta` 中 `!c` 断言，进程中止。
+- **直接原因**：当前固定版本 `src/base/gemm.h` 明确不支持该可选输入，测试超出了现有接口支持范围。
+- **处理方法**：按真实接口改用无 C、alpha=.75、beta=0 的批量测试；BF16/F16 均 max_abs=0。没有更改无关的 C 输入支持范围。
+
+- **报错现象**：源码搜索命令 `rg` 报 `command not found`；一次探索读取 `src/native/caster.h` 报文件不存在。
+- **直接原因**：容器未安装 rg，且该探索路径不属于当前源码布局。
+- **处理方法**：改用现有 grep 和真实 `src/native/cuda/...` 路径继续检查，未因此改动环境依赖。
+
+- **报错现象**：构建输出包含旧算子 `RandomSampleInfinilm`、`ZerosInfinilm` 的弃用警告。
+- **直接原因**：现有公共头文件仍保留旧接口。
+- **处理方法**：如实保留构建日志；构建和运行均成功，未扩展本步范围。
+
+- **报错现象**：首次暂存检查将补丁空白上下文行的单个空格报告为 `trailing whitespace`。
+- **直接原因**：统一 diff 格式以一个空格标记上下文行，空白上下文行会被外层 Git 空白检查识别。
+- **处理方法**：去除这些空白上下文行的单空格；`git apply --check` 和暂存区 `git diff --cached --check` 均成功。未更改补丁产生的源码内容。
+
+- **报错现象**：HPCC/Mars 后端验证未执行。
+- **直接原因**：当前容器无 HPCC/Mars SDK。
+- **处理方法**：本步结论仅覆盖当前 MACA/MetaX 实机；不声明其他后端通过。
+
+## **7. 下一步衔接**
+
+- **已就绪的输出物**：安装在 `/data/.infini/lib/libinfiniops.so` 的修复库、可自动应用和还原的独立补丁、实际设备算子测试及统一五项验收入口；定制 PyTorch 版本和 ABI 均保持原值。
+- **下一步计划**：`Step 2.2` 的具体工程内容以用户下一步要求为准；开始前加载 `env_setup.sh`，确认安装库、ABI=1、子模块干净并复用本步验收入口。本轮不开始未给定的下一步。
