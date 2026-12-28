@@ -7,7 +7,7 @@
 | Step 0.0 | 已完成 | aadccae |
 | Step 1.1 | 已完成 | c58724c |
 | Step 1.1-R1 | 已完成 | 3a04c0f |
-| Step 1.2 | 已完成 | 本次源码提交后回填 |
+| Step 1.2 | 已完成 | 9f52a48 |
 
 ---
 
@@ -1071,6 +1071,8 @@ git ls-remote origin refs/heads/feat/gemma4-metax
 
 - **涉及文件与改动说明**：.gitignore 放行三个指定JSON，shell脚本已有 `/scripts/gemma4/*.sh` 例外规则。worklogs/WORKLOG.md 保留所有旧记录，追加本步七节内容与顶部目录项。源码与日志一起提交后，再回填本步源码提交号并提交目录表。
 - **关键参数与决策依据**：不暂存PNG、WAV、NPY、safetensors、build或artifacts产物，上传后比对本地与远端HEAD。没有修改模型权重、SDK、PyTorch或Transformers。
+
+本步源码、三个索引与完整工作日志已一起提交到 `9f52a48b4015b966de14e6b34583e2a37460809d`，推送后远程查询返回相同提交号。目录表指向该源码提交。
 
 ## **4. 文件变更清单**
 
