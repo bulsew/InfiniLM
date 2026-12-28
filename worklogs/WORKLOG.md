@@ -10,6 +10,7 @@
 | Step 1.2 | 已完成 | 9f52a48 |
 | Step 2.1 | 已完成 | 5759b64 |
 | Step 2.2 | 已完成 | 7e36b60 |
+| Step 3.1 | 已完成 | 待回填源码提交 |
 
 ---
 
@@ -1600,3 +1601,219 @@ No broken requirements found.
 
 - **已就绪的输出物**：已安装InfiniLM中的四类设备核函数、公共C++声明、Python绑定、真实E2B对账测试和统一验收入口；原定制PyTorch与ABI保持不变。
 - **下一步计划**：`Step 2.3`的工程范围以用户后续要求为准。开始前加载恢复脚本，核对ABI=1、连续布局契约、模型路径和本步验收结果；本轮不执行未给定的下一步。
+
+---
+
+# **工作日志：Step 3.1 — Gemma4Config 与逐层 LayerSpec 自动派发器**
+
+## **1. 基本信息**
+
+| 字段 | 内容 |
+| ---- | -------------------------------------- |
+| 所属阶段 | Phase 3（对应里程碑 M9–M10）；Phase 2（M8）已在 Step 2.2 完成 |
+| 执行状态 | 已完成 |
+| 运行环境 | x86_64 / MetaX C550，Wavefront=64 / MACA 3.10.2.6 / mxcc 1.0.0，`-x maca` / Python 3.12.11 / PyTorch 2.10.0+metax3.10.2.6 / Transformers 5.24.1 / ABI=1 |
+| 前置依赖 | Step 2.2（确认已满足），源码7e36b60、目录表763ee4d；本地完整模型及已有三套验收入口可用 |
+
+## **2. 这一步干了什么（目标与结果摘要）**
+
+- Gemma4Config是解析模型JSON配置的C++结构体，LayerSpec是记录每层注意力几何、共享来源及前馈宽度的结构体。本步复用已有nlohmann/json库完成字段解析、默认值、校验和逐层派发，没有模型名称分支。
+- 仅从ModelScope下载三份补充官方config.json，共13,581字节，未下载其他模型权重。使用四款官方模型的meta实例完成167/167层核对；meta是只保留张量形状、不分配真实参数存储的PyTorch设备。
+- 仅读取本地权重文件263,960字节头部，核对35层共210项形状/运行投影缺失关系。发现40个共享层冗余K/V张量物理存在，用户明确同意按官方忽略规则验收，原权重文件没有修改。K/V表示注意力的键和值。
+- 新增只读Python检查接口及统一五项验收脚本；三套历史回归通过，显存恢复860 MiB，递归子模块干净。
+- 若不先确定这些规则，后续全局层会分配错误的KV头数，共享层会重复建立投影，MLP可能错用6144而非12288的宽度，最终出现权重形状不匹配或缓存来源错误。本步不执行后续模型运行时接入。
+
+## **3. 具体怎么干的（按执行顺序逐项记录）**
+
+### **3.1 实查官方配置、模块及逐层规则**
+
+- **目的**：以Transformers 5.24.1实际代码确定推导逻辑。
+- **执行命令**：所有远程命令组均先执行环境恢复入口。
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  git status --short
+  cat AGENTS.md
+  cat /opt/conda/lib/python3.12/site-packages/transformers/models/gemma4/configuration_gemma4.py
+  cat /data/models/gemma-4-E2B-it/config.json
+  sed -n '1045,1133p' /opt/conda/lib/python3.12/site-packages/transformers/models/gemma4/modeling_gemma4.py
+  sed -n '1125,1185p' /opt/conda/lib/python3.12/site-packages/transformers/models/gemma4/modeling_gemma4.py
+  sed -n '1330,1421p' /opt/conda/lib/python3.12/site-packages/transformers/models/gemma4/modeling_gemma4.py
+  sed -n '1530,1610p' /opt/conda/lib/python3.12/site-packages/transformers/models/gemma4/modeling_gemma4.py
+  ls third_party/json/single_include/nlohmann/json.hpp
+  ```
+
+- **涉及文件与改动说明**：读取官方`configuration_gemma4.py`、`modeling_gemma4.py`和`modeling_rope_utils.py`，未改动官方代码。读取现有JSON子模块头文件；没有手写JSON字符串解析器。JSON是本任务使用的结构化配置文件格式。
+- **关键参数与决策依据**：
+  - `Gemma4Config`顶层与`text_config`、`vision_config`、`audio_config`分开保留；视觉/音频塔按子配置是否非null判断。官方模型源码第2231、2235行直接以此创建模块。
+  - 配置源码第183–224行：未给`layer_types`时按5个滑窗加1个全局层生成；末层强制为`full_attention`。`use_bidirectional_attention="all"`时滑窗变为`window//2+1`；`"vision"`保留原窗口。全局层采用`global_head_dim`；仅当`attention_k_eq_v`开启且`num_global_key_value_heads`非空时覆盖全局KV头数。显式`per_layer_config`存在时不再自动生成全局覆盖。
+  - 模型源码第1154–1156行：`attention_k_eq_v`只在非滑窗层生效，注意力`attn_scaling=1.0`。该缩放不使用head_dim或query_pre_attn_scalar的平方根倒数。
+  - 配置源码第226–249行：`first_shared_layer = num_hidden_layers - num_kv_shared_layers`，后缀层为reuse，前缀中每种层类型的最后一层为store来源。复用层按同类型来源映射，生产层的来源记自身。
+  - 模型源码第1054–1059行：`use_double_wide_mlp = config.use_double_wide_mlp and is_kv_shared_layer`；只有满足这两个条件才乘2。
+  - RoPE是按位置旋转注意力向量维度的编码。官方proportional实现保留完整head_dim，前`floor(partial_rotary_factor*head_dim/2)`个频率非零，其余为零；按rotate_half连接两段。全局512维、partial=0.25时旋转`[0,64)`及`[256,320)`，factor用于频率除法。逐层测试调用官方RoPE函数和`apply_rotary_pos_emb`验证非连续切片。
+  - 模型源码第1345–1355行：PLE按`hidden_size_per_layer_input`是否非零创建；MoE按`enable_moe_block`创建router和experts。PLE表示逐层附加输入嵌入；MoE表示按路由选择专家前馈模块的结构。
+  - `hidden_activation`、`rms_norm_eps`、`final_logit_softcapping`、`tie_word_embeddings`及特殊Token ID均独立保留。Token ID是词表中的整数编号。顶层PAD/BOS实际为null，文本层为0/2；顶层EOS为`[1,106]`，文本EOS为1，不能合并丢失信息。
+
+### **3.2 仅获取三款官方配置文件**
+
+- **目的**：验证四款模型全部167层，同时避免下载额外权重。
+- **执行命令**：先使用ModelScope的`model_file_download(model_id, 'config.json', local_dir=...)`逐文件下载，随后固化为可复现入口并实际运行：
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  python3 scripts/gemma4/fetch_gemma4_configs.py > build/gemma4-step3.1/config-downloads.json
+  ```
+
+- **涉及文件与改动说明**：`scripts/gemma4/fetch_gemma4_configs.py`（新建）仅请求`google/gemma-4-E4B-it`、`google/gemma-4-31B-it`、`google/gemma-4-26B-A4B-it`各自的`config.json`，写到`/data/models/<model>/config.json`。这些文件均在仓库外，不提交Git。
+- **关键参数与决策依据**：三份文件分别为5145、4621、3815字节，共13,581字节，全部成功；31B和26B-A4B的audio_config确为null。四份配置校验值如下。
+
+| 官方模型 | 字节数 | config.json SHA-256 |
+| --- | --- | --- |
+| google/gemma-4-E2B-it | 4954 | `1b28f3d2c3100f6c594754b81107428bd7b822a7f48272ca681dae9d2ec38330` |
+| google/gemma-4-E4B-it | 5145 | `33b10c02df3c2e8536cf323d29d53262aaa2f4d11dbe19bc729373fbe90295d4` |
+| google/gemma-4-31B-it | 4621 | `e967dd38bc5cfd38bd09a995a7bf4a754075df2b46aba68f7fbb5a791e6d8dd1` |
+| google/gemma-4-26B-A4B-it | 3815 | `ed0c1eb3633de771906e9ba004a44cc5635bcc06ee2062077c3d2e88a50707d3` |
+
+### **3.3 实现C++解析器、LayerSpec及只读绑定**
+
+- **目的**：由配置字段推导每层结构，并对非法输入抛出明确异常。
+- **执行命令**：
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  bash scripts/gemma4/build_infinilm.sh > build/gemma4-step3.1/build.log 2>&1
+  python3 -u tests/gemma4/test_step3_1_layer_specs.py > build/gemma4-step3.1/layer_specs.log 2>&1
+  ```
+
+- **涉及文件与改动说明**：
+  - `csrc/models/gemma4/gemma4_config.hpp`（新建）：定义配置结构和逐层结构，包含Q/KV头数、head_dim、RoPE参数及切片起点、缩放、投影存在标志、共享来源、Dense宽度、PLE和MoE字段；保存完整原始配置和归一化塔子配置。
+  - `csrc/models/gemma4/gemma4_config.cpp`（新建）：实现`from_json`、`from_json_string`、默认值处理、同类型Shared-KV来源派发、全局KV覆盖门控、Double-Wide规则及整数/范围/层数/共享来源校验；异常统一为带`[Gemma4Config]`前缀的`std::runtime_error`。没有任何模型名称匹配。
+  - `csrc/models/gemma4/gemma4_config_bindings.cpp`（新建）：提供`gemma4_parse_config(path)`与可选字符串接口。所有解析和派发在C++完成；Python标准库json仅把结果序列化字符串转成独立dict。
+  - `csrc/pybind11/bindings.cc`（修改）：注册配置检查接口。既有`xmake.lua`递归`csrc/**.cpp`规则已自动包含两个新CPP，无需重复添加文件或修改构建规则。
+- **关键参数与决策依据**：ABI保持1，复用既有`--no-build-isolation --no-deps`安装流程。Shared-KV来源必须是更早的同类型拥有者，头维和KV头数必须兼容；独立模型不接受没有生产者的全层reuse。LayerSpec中未启用的MoE维度为0，原始null字段仍保留。显式逐层覆盖支持已实现的几何/激活/归一化/RoPE字段，其他覆盖明确报错，不静默忽略。原始顶层Token ID、文本Token ID及有效Token ID分别输出。
+
+### **3.4 物理权重核对、门禁差异处理及统一验收**
+
+- **目的**：同时验证官方实际模块、磁盘真实权重、静态约束和错误路径。
+- **执行命令**：
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  python3 -u tests/gemma4/test_step3_1_layer_specs.py > build/gemma4-step3.1/layer_specs.log 2>&1
+  bash scripts/gemma4/validate_step3_1.sh > build/gemma4-step3.1/validation.log 2>&1
+  git diff --check
+  bash -n scripts/gemma4/validate_step3_1.sh
+  ```
+
+- **涉及文件与改动说明**：`tests/gemma4/test_step3_1_layer_specs.py`（新建）在meta设备实例化四款官方完整模型，逐层读取实际模块、投影形状、缓存store/reuse标志、MLP宽度、PLE门和专家参数形状。权重检查使用8字节长度字段读取JSON头，不加载张量数据。`scripts/gemma4/validate_step3_1.sh`（新建）构建安装后执行本步测试和Step 1.1、2.1、2.2全部入口，最后验证显存及子模块。
+- **关键参数与决策依据**：
+  - 167/167层完成，报告字段断言计数为5835，失败列表为空；另完成末尾零显存及40个冗余投影计数检查。
+  - 物理文件第15层`k_proj.weight`实际为`[256,1536]`，原“共享层磁盘张量必须不存在”断言首次失败。完整检查确认20个共享层共40个K/V投影仍保留在原文件。
+  - 官方模型源码第1582–1588行把共享层k_proj/v_proj/k_norm/v_norm列入`_keys_to_ignore_on_load_unexpected`。运行模块不创建这些投影，与原始checkpoint仍有冗余权重同时成立。
+  - 已向用户给出上述真实证据，用户明确回复：**“按官方真实行为验收，并在日志记录差异”**。因此第2门禁改为：核对全部210项真实形状，验证40个冗余权重的形状与BF16类型、官方忽略前缀匹配及对应运行投影不存在。保留`original_absence_gate=FAIL`作为事实记录，批准后的`official_checkpoint_gate=PASS`作为验收结论；未修改权重或owns_kv规则。
+  - 只读取头部263,960字节，张量数据读取0字节。10项非法输入全部抛RuntimeError；模型名称和CPU回退标记扫描均0；解析测试前后PyTorch CUDA分配均0字节。
+
+### **3.5 单文件日志追加、提交与远程校验**
+
+- **目的**：把源码、测试和用户确认后的真实验收结果一起备份。
+- **执行命令**：
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  git diff --check
+  git status --short
+  git add csrc/models/gemma4/gemma4_config.hpp csrc/models/gemma4/gemma4_config.cpp csrc/models/gemma4/gemma4_config_bindings.cpp csrc/pybind11/bindings.cc scripts/gemma4/fetch_gemma4_configs.py tests/gemma4/test_step3_1_layer_specs.py scripts/gemma4/validate_step3_1.sh worklogs/WORKLOG.md
+  git diff --cached --check
+  git diff --cached --name-only
+  git commit -m "feat(gemma4): derive config and per-layer geometry from JSON"
+  git push origin feat/gemma4-metax
+  git rev-parse HEAD
+  git ls-remote origin refs/heads/feat/gemma4-metax
+  ```
+
+- **涉及文件与改动说明**：`worklogs/WORKLOG.md`追加本节并更新目录表，保留原日志。既有`.gitignore`已放行`scripts/gemma4/*.sh`和`worklogs/*.md`，`AGENTS.md`规范继续生效，无需修改。
+- **关键参数与决策依据**：只暂存8个明确文件，不含build、动态库、artifacts或下载配置目录。源码提交后用独立文档提交回填目录表，交付时验证最终本地和远程HEAD一致。
+
+## **4. 文件变更清单**
+
+| 文件路径 | 操作类型（新建/修改/删除） | 作用说明 |
+| ----- | -------------- | ---- |
+| `csrc/models/gemma4/gemma4_config.hpp` | 新建 | 配置和LayerSpec公共结构 |
+| `csrc/models/gemma4/gemma4_config.cpp` | 新建 | JSON解析、校验及配置驱动派发 |
+| `csrc/models/gemma4/gemma4_config_bindings.cpp` | 新建 | 只读Python检查接口 |
+| `csrc/pybind11/bindings.cc` | 修改 | 注册新接口 |
+| `scripts/gemma4/fetch_gemma4_configs.py` | 新建 | 仅下载三款官方配置 |
+| `tests/gemma4/test_step3_1_layer_specs.py` | 新建 | 167层、物理头部、静态扫描及非法输入检查 |
+| `scripts/gemma4/validate_step3_1.sh` | 新建 | 五项统一验收及三套历史回归 |
+| `worklogs/WORKLOG.md` | 修改 | 追加日志、用户确认事项及目录表 |
+
+## **5. 验收测试与定量门禁核对**
+
+- **验证命令**：
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  bash scripts/gemma4/validate_step3_1.sh > build/gemma4-step3.1/validation.log 2>&1
+  cat build/gemma4-step3.1/acceptance.json
+  ```
+
+- **门禁核对表**：
+
+| 序号 | 验收项 | 目标标准 | 实测结果（附关键原始输出） | 结论 |
+| -- | --- | ---- | ------------- | ----------- |
+| 1 | 四模型官方结构映射 | 167层逐字段零差异 | 35+42+60+30=167/167；报告field_assertions=5835，failures=[]；meta参数设备正确，CUDA分配0→0字节 | PASS |
+| 2 | 物理权重与运行投影（用户批准口径） | 210项物理形状与运行存在性分别验证，冗余权重符合官方忽略规则 | 35/35层、210项通过；40个冗余K/V投影形状和BF16类型正确，匹配官方忽略前缀，运行模块中不存在；读取头部263960字节，张量数据0字节；原磁盘缺失断言FAIL事实保留 | PASS |
+| 3 | 无模型名及CPU回退标记 | 两种扫描匹配数均0 | model_name_matches=0，cpu_fallback_matches=0 | PASS |
+| 4 | 非法配置容错 | 明确RuntimeError，不崩溃 | 10/10项通过：路径、JSON、model_type、层长度、缺少KV生产者、全层共享、负头数、非整数维度、伪造来源、非法partial | PASS |
+| 5 | 历史回归、显存与子模块 | 三套入口PASS，显存860±2 MiB，子模块干净 | STEP_1_1_ALL_GATES_PASS、STEP_2_1_ALL_5_GATES_PASS、STEP_2_2_ALL_5_GATES_PASS；baseline=860、after_exit=860、delta=0；递归工作区干净 | PASS |
+
+四模型关键配置实测摘要，KV列按“滑窗/全局”顺序，四款头维均为256/512：
+
+| 模型 | 层数 | hidden_size | Q头 | KV头（滑/全） | owns/reuse | Dense宽度 | PLE维度 | MoE | 视觉/音频 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| gemma-4-E2B-it | 35 | 1536 | 8 | 1/1 | 15/20 | 6144/12288 | 256 | 无 | True/True |
+| gemma-4-E4B-it | 42 | 2560 | 8 | 2/2 | 24/18 | 10240 | 256 | 无 | True/True |
+| gemma-4-31B-it | 60 | 5376 | 32 | 16/4 | 60/0 | 21504 | 0 | 无 | True/False |
+| gemma-4-26B-A4B-it | 30 | 2816 | 16 | 8/2 | 30/0 | 2112 | 0 | 128专家，top8，宽704 | True/False |
+
+四模型顶层特殊Token实测一致：PAD=null、BOS=null、EOS=[1,106]、BOI=255999、image=258880、EOI=258882、BOA=256000、audio=258881、EOA的id/index均258883、video=258884；文本PAD=0、BOS=2、EOS=1。有效值优先保留非空顶层值，再回退文本值。
+
+共同规则：head_dim为256/512，rotary_half_pairs为128/64，rope_theta为10000/1000000，factor=1，attn_scaling=1；四模型均有视觉塔，后两款无音频塔。MoE模型每层128专家、top-k=8、专家中间宽度704，同时保留Dense MLP宽度2112。词表均262144、激活均gelu_pytorch_tanh、eps均1e-6、final_logit_softcapping均30、tie_word_embeddings均true。
+
+Shared-KV来源：E2B第15–34层的滑窗/全局消费者分别引用13/14；E4B第24–41层分别引用22/23；其余两款没有共享消费者，生产层来源为自身。即使没有消费者，官方仍将每类最后一层标为store，C++同步保留该标志。
+
+实际非法配置输出：
+
+| 测试项 | 实测异常核心信息 |
+| --- | --- |
+| missing_file | `[Gemma4Config] cannot open config file: /tmp/gemma4-config-d6b3fyzh/missing_file.json` |
+| corrupt_json | `[Gemma4Config] parse failed: [json.exception.parse_error.101] parse error at line 1, column 2: syntax error while parsing object key - invalid literal; last read: '{b'; expected string literal` |
+| wrong_model_type | `[Gemma4Config] parse failed: [Gemma4Config] model_type must be gemma4` |
+| layer_length | `[Gemma4Config] parse failed: [Gemma4Config] layer_types length must equal num_hidden_layers` |
+| missing_kv_producer | `[Gemma4Config] parse failed: [Gemma4Config] Shared-KV missing same-type producer; invalid kv_source_layer_idx` |
+| all_shared | `[Gemma4Config] parse failed: [Gemma4Config] Shared-KV requires an earlier same-type producer; invalid kv_source_layer_idx` |
+| negative_heads | `[Gemma4Config] parse failed: [Gemma4Config] num_attention_heads is out of range` |
+| non_integer_dimension | `[Gemma4Config] parse failed: [Gemma4Config] head_dim must be an integer` |
+| invalid_override_source | `[Gemma4Config] parse failed: [Gemma4Config] unsupported per_layer_config field: kv_source_layer_idx (KV sources are derived)` |
+| invalid_partial | `[Gemma4Config] parse failed: [Gemma4Config] partial_rotary_factor must be in [0, 1]` |
+
+原始记录位于`build/gemma4-step3.1/{layer_specs.json,layer_specs.log,acceptance.json,validation.log,build.log,step1_1-regression.log,step2_1-regression.log,step2_2-regression.log,after-smi.log}`，不提交构建输出。最终标记：`STEP_3_1_ALL_5_GATES_PASS`。
+
+## **6. 遇到的问题与解决记录**
+
+- **报错现象**：初始物理检查报`physical.model.language_model.layers.15.self_attn.k_proj.weight`，实际`[256,1536]`，原期望不存在。
+- **直接原因**：原始checkpoint保留共享层冗余投影，官方运行模块删除对应投影并明确忽略加载这些权重；原门禁把两种存在性混为同一要求。
+- **处理方法**：核实官方1582–1588行、读取全部35层头部、得到40个冗余张量证据后请求确认。用户同意按官方真实行为验收。补充独立物理形状、BF16类型、官方忽略规则和运行模块缺失验证，原文件与原始失败事实均保留。
+
+- **报错现象**：其他非法JSON、路径、层长度、KV来源、维度或RoPE参数输入均触发预期异常，完整信息见上表。
+- **直接原因**：测试故意构造不满足配置契约的输入。
+- **处理方法**：统一抛带前缀的std::runtime_error，经Pybind11映射为RuntimeError；10项均通过，无进程崩溃。
+
+- **报错现象**：HPCC/Mars硬件验证未执行。
+- **直接原因**：当前环境无对应SDK和硬件。
+- **处理方法**：配置派发在本机完成验证；历史核函数回归仅声明现有MACA/MetaX环境通过。
+
+## **7. 下一步衔接**
+
+- **已就绪的输出物**：配置解析和逐层结构接口、只读检查绑定、四份真实配置、完整167层对账结果、35层物理权重检查及统一验收脚本。后续加载器可依据owns_kv、has_k_proj、has_v_proj跳过共享层冗余权重，按kv_source_layer_idx引用缓存。
+- **下一步计划**：`Step 3.2`的具体工程范围以用户后续要求为准；开始前加载恢复脚本并检查ABI=1、配置路径、源提交及本步门禁，不提前实施未给定的运行时接入。

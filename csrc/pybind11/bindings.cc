@@ -16,7 +16,10 @@ void bind_gemma4_probe(py::module_ &m);
 void bind_gemma4_common_kernels(py::module_ &m);
 #endif
 
+void bind_gemma4_config(py::module_ &m);
+
 PYBIND11_MODULE(_infinilm, m) {
+    bind_gemma4_config(m);
 #ifdef GEMMA4_WITH_METAX
     bind_gemma4_probe(m);
     bind_gemma4_common_kernels(m);
