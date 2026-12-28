@@ -1,0 +1,105 @@
+{
+  "cases": [
+    {
+      "category": "facts_science",
+      "id": "T01",
+      "prompt": "为什么月球上的自由落体加速度小于地球？给出近似值与单位。"
+    },
+    {
+      "category": "facts_science",
+      "id": "T02",
+      "prompt": "At sea level, why does water boil near 100 degrees Celsius? State the pressure assumption."
+    },
+    {
+      "category": "facts_science",
+      "id": "T03",
+      "prompt": "区分病毒与细菌，分别说明抗生素是否直接有效。"
+    },
+    {
+      "category": "facts_science",
+      "id": "T04",
+      "prompt": "Name the SI units of force, energy, and power, and one equation connecting energy and power."
+    },
+    {
+      "category": "code",
+      "id": "T05",
+      "prompt": "Write Python stable_unique(items), preserving first occurrence order. Return code only."
+    },
+    {
+      "category": "code",
+      "id": "T06",
+      "prompt": "Write C++17 code using std::lower_bound to find the first index with value >= x in a sorted vector."
+    },
+    {
+      "category": "code",
+      "id": "T07",
+      "prompt": "Write SQL: from sales(customer_id, amount), select customers whose SUM(amount)>100, ordered by total descending."
+    },
+    {
+      "category": "code",
+      "id": "T08",
+      "prompt": "Give a regular expression matching exactly a nonnegative decimal integer without leading zeros, except 0 itself."
+    },
+    {
+      "category": "math",
+      "id": "T09",
+      "prompt": "求解 3x+7=22，写出代入检验。"
+    },
+    {
+      "category": "math",
+      "id": "T10",
+      "prompt": "If f(x)=x^3-2x, compute f'(2) and state the differentiation rule."
+    },
+    {
+      "category": "math",
+      "id": "T11",
+      "prompt": "化简 (a+b)^2-(a-b)^2，并说明展开后的抵消项。"
+    },
+    {
+      "category": "math",
+      "id": "T12",
+      "prompt": "A fair die is rolled twice. What is the probability that the sum is 7? Give an exact fraction."
+    },
+    {
+      "category": "bilingual",
+      "id": "T13",
+      "prompt": "将“他很可能已经走了”翻译为自然英语，保留推测语气。"
+    },
+    {
+      "category": "bilingual",
+      "id": "T14",
+      "prompt": "Explain in English how “实际的” differs from English “actual”; then give one Chinese example."
+    },
+    {
+      "category": "bilingual",
+      "id": "T15",
+      "prompt": "先用中文解释 precision 与 recall 的区别，再用一句英文概括。"
+    },
+    {
+      "category": "bilingual",
+      "id": "T16",
+      "prompt": "Translate “I used to work here” into Chinese and distinguish it from “I am used to working here”."
+    },
+    {
+      "category": "format",
+      "id": "T17",
+      "prompt": "只输出紧凑JSON，键按name,count,ok排序，值分别为测试、3、true；不要代码围栏。"
+    },
+    {
+      "category": "format",
+      "id": "T18",
+      "prompt": "Output only a Markdown table with columns Symbol and Value, rows pi/3.14 and e/2.72."
+    },
+    {
+      "category": "format",
+      "id": "T19",
+      "prompt": "仅输出LaTeX公式，表示从1到n的整数和，不要代码围栏或解释。"
+    },
+    {
+      "category": "format",
+      "id": "T20",
+      "prompt": "严格原样输出一行，不添加其他内容：中文“引号”、全角：；英文!? — ✅🚀"
+    }
+  ],
+  "seed": 20260404
+}

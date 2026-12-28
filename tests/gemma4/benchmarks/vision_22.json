@@ -1,0 +1,249 @@
+{
+  "asset_policy": "22 PNG files; multi-image and multi-turn rows reuse those assets",
+  "budget_parameter": "images_kwargs.max_soft_tokens",
+  "cases": [
+    {
+      "height": 512,
+      "id": "V01",
+      "images": [
+        "artifacts/gemma4_benchmarks/V01.png"
+      ],
+      "max_soft_tokens": 70,
+      "prompt": "描述图中的大号数字、主要色块与几何图形，并指出横纵方向。",
+      "width": 512
+    },
+    {
+      "height": 480,
+      "id": "V02",
+      "images": [
+        "artifacts/gemma4_benchmarks/V02.png"
+      ],
+      "max_soft_tokens": 70,
+      "prompt": "描述图中的大号数字、主要色块与几何图形，并指出横纵方向。",
+      "width": 640
+    },
+    {
+      "height": 512,
+      "id": "V03",
+      "images": [
+        "artifacts/gemma4_benchmarks/V03.png"
+      ],
+      "max_soft_tokens": 140,
+      "prompt": "描述图中的大号数字、主要色块与几何图形，并指出横纵方向。",
+      "width": 512
+    },
+    {
+      "height": 480,
+      "id": "V04",
+      "images": [
+        "artifacts/gemma4_benchmarks/V04.png"
+      ],
+      "max_soft_tokens": 140,
+      "prompt": "描述图中的大号数字、主要色块与几何图形，并指出横纵方向。",
+      "width": 640
+    },
+    {
+      "height": 512,
+      "id": "V05",
+      "images": [
+        "artifacts/gemma4_benchmarks/V05.png"
+      ],
+      "max_soft_tokens": 280,
+      "prompt": "描述图中的大号数字、主要色块与几何图形，并指出横纵方向。",
+      "width": 512
+    },
+    {
+      "height": 480,
+      "id": "V06",
+      "images": [
+        "artifacts/gemma4_benchmarks/V06.png"
+      ],
+      "max_soft_tokens": 280,
+      "prompt": "描述图中的大号数字、主要色块与几何图形，并指出横纵方向。",
+      "width": 640
+    },
+    {
+      "height": 512,
+      "id": "V07",
+      "images": [
+        "artifacts/gemma4_benchmarks/V07.png"
+      ],
+      "max_soft_tokens": 560,
+      "prompt": "描述图中的大号数字、主要色块与几何图形，并指出横纵方向。",
+      "width": 512
+    },
+    {
+      "height": 480,
+      "id": "V08",
+      "images": [
+        "artifacts/gemma4_benchmarks/V08.png"
+      ],
+      "max_soft_tokens": 560,
+      "prompt": "描述图中的大号数字、主要色块与几何图形，并指出横纵方向。",
+      "width": 640
+    },
+    {
+      "height": 512,
+      "id": "V09",
+      "images": [
+        "artifacts/gemma4_benchmarks/V09.png"
+      ],
+      "max_soft_tokens": 1120,
+      "prompt": "描述图中的大号数字、主要色块与几何图形，并指出横纵方向。",
+      "width": 512
+    },
+    {
+      "height": 480,
+      "id": "V10",
+      "images": [
+        "artifacts/gemma4_benchmarks/V10.png"
+      ],
+      "max_soft_tokens": 1120,
+      "prompt": "描述图中的大号数字、主要色块与几何图形，并指出横纵方向。",
+      "width": 640
+    },
+    {
+      "height": 192,
+      "id": "V11",
+      "images": [
+        "artifacts/gemma4_benchmarks/V11.png"
+      ],
+      "max_soft_tokens": 1120,
+      "prompt": "描述图中的大号数字、主要色块与几何图形，并指出横纵方向。",
+      "width": 1344
+    },
+    {
+      "height": 1344,
+      "id": "V12",
+      "images": [
+        "artifacts/gemma4_benchmarks/V12.png"
+      ],
+      "max_soft_tokens": 1120,
+      "preprocess": {
+        "do_resize": false,
+        "integer_upscale": 3,
+        "processor_size": [
+          576,
+          4032
+        ],
+        "reason": "Installed official auto-resize gives 1056 at budget1120. Explicit aspect-preserving 3x input gives exactly 1008 valid pooled tokens.",
+        "resample": "nearest",
+        "source_size": [
+          192,
+          1344
+        ]
+      },
+      "prompt": "描述图中的大号数字、主要色块与几何图形，并指出横纵方向。",
+      "width": 192
+    },
+    {
+      "height": 288,
+      "id": "V13",
+      "images": [
+        "artifacts/gemma4_benchmarks/V13.png"
+      ],
+      "max_soft_tokens": 1120,
+      "prompt": "描述图中的大号数字、主要色块与几何图形，并指出横纵方向。",
+      "width": 960
+    },
+    {
+      "height": 960,
+      "id": "V14",
+      "images": [
+        "artifacts/gemma4_benchmarks/V14.png"
+      ],
+      "max_soft_tokens": 1120,
+      "prompt": "描述图中的大号数字、主要色块与几何图形，并指出横纵方向。",
+      "width": 288
+    },
+    {
+      "height": 560,
+      "id": "V15",
+      "images": [
+        "artifacts/gemma4_benchmarks/V15.png"
+      ],
+      "max_soft_tokens": 1120,
+      "prompt": "描述图中的大号数字、主要色块与几何图形，并指出横纵方向。",
+      "width": 560
+    },
+    {
+      "height": 560,
+      "id": "V16",
+      "images": [
+        "artifacts/gemma4_benchmarks/V16.png"
+      ],
+      "max_soft_tokens": 1120,
+      "prompt": "描述图中的大号数字、主要色块与几何图形，并指出横纵方向。",
+      "width": 560
+    },
+    {
+      "height": 560,
+      "id": "V17",
+      "images": [
+        "artifacts/gemma4_benchmarks/V17.png"
+      ],
+      "max_soft_tokens": 1120,
+      "prompt": "描述图中的大号数字、主要色块与几何图形，并指出横纵方向。",
+      "width": 560
+    },
+    {
+      "height": 560,
+      "id": "V18",
+      "images": [
+        "artifacts/gemma4_benchmarks/V18.png"
+      ],
+      "max_soft_tokens": 1120,
+      "prompt": "描述图中的大号数字、主要色块与几何图形，并指出横纵方向。",
+      "width": 560
+    },
+    {
+      "height": 560,
+      "id": "V19",
+      "images": [
+        "artifacts/gemma4_benchmarks/V19.png",
+        "artifacts/gemma4_benchmarks/V20.png"
+      ],
+      "max_soft_tokens": 280,
+      "prompt": "只报告第1张图的底色和字母数字，不要描述第2张。",
+      "width": 560
+    },
+    {
+      "height": 560,
+      "id": "V20",
+      "images": [
+        "artifacts/gemma4_benchmarks/V19.png",
+        "artifacts/gemma4_benchmarks/V20.png"
+      ],
+      "max_soft_tokens": 280,
+      "prompt": "分别描述两张图的底色、文字颜色和文字内容。",
+      "width": 560
+    },
+    {
+      "height": 560,
+      "id": "V21",
+      "images": [
+        "artifacts/gemma4_benchmarks/V01.png",
+        "artifacts/gemma4_benchmarks/V21.png",
+        "artifacts/gemma4_benchmarks/V22.png"
+      ],
+      "max_soft_tokens": 280,
+      "multi_turn": true,
+      "prompt": "依次回顾三张图，按红、绿、蓝背景列出大号数字。",
+      "width": 560
+    },
+    {
+      "height": 560,
+      "id": "V22",
+      "images": [
+        "artifacts/gemma4_benchmarks/V01.png",
+        "artifacts/gemma4_benchmarks/V21.png",
+        "artifacts/gemma4_benchmarks/V22.png"
+      ],
+      "max_soft_tokens": 280,
+      "multi_turn": true,
+      "prompt": "比较上一张蓝底图和最早的红底图，分别说出数字与共同几何图形。",
+      "width": 560
+    }
+  ],
+  "seed": 20260404
+}

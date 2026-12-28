@@ -7,6 +7,7 @@
 | Step 0.0 | 已完成 | aadccae |
 | Step 1.1 | 已完成 | c58724c |
 | Step 1.1-R1 | 已完成 | 3a04c0f |
+| Step 1.2 | 已完成 | 本次源码提交后回填 |
 
 ---
 
@@ -838,3 +839,312 @@ HPCC/Mars 分支及设备执行错误的故障注入未执行，与原 Step 1.1 
 
 - **已就绪的输出物**：新容器中的开发分支、8 个固定子模块、完整模型、ABI=1 的库和已安装 InfiniLM，均恢复至原 Step 1.1 能力。入口保持 cd /data/InfiniLM && source scripts/gemma4/env_setup.sh。
 - **下一步计划**：等待正式 Step 1.2 任务。当前恢复完成不表示模型推理已经实现或验证。
+
+---
+
+# **工作日志：Step 1.2 — 官方公式、只读审计、离线评测集与 HF Golden**
+
+## **1. 基本信息**
+
+| 字段 | 内容 |
+| ---- | -------------------------------------- |
+| 所属阶段 | Phase 1（官方基准准备，正式 M 编号未提供） |
+| 执行状态 | 已完成 |
+| 运行环境 | x86_64 / MetaX C550 / MACA 3.10.2.6 / mxcc 1.0.0 / Python 3.12.11 / torch 2.10.0+metax3.10.2.6 / transformers 5.24.1 / ABI=1 |
+| 前置依赖 | Step 1.1 与新容器恢复已满足，开始时分支 feat/gemma4-metax，提交 4bc0b77 |
+
+## **2. 这一步干了什么（目标与结果摘要）**
+
+- 用安装环境中的官方 Gemma4 类和真实张量验证六项公式，记录真实源码路径及行号，未修改 Transformers 或 PyTorch。
+- 只读取 safetensors 文件头和配置，确认 2011 个 BF16 权重键、928 个零维标量，磁盘文件没有截断或多余尾部。
+- 离线生成 20 条文本、22 组视觉与 19 组音频，63 个文件连续两次生成后的 SHA-256 完全一致。SHA-256 是用于逐字节核对文件内容的摘要算法。
+- 用 HF（Hugging Face Transformers 提供的官方模型实现）执行两轮完整 Golden 导出。Golden 是供后续实现对比的参考输出文件。47 个生成用例、746 个生成 Token ID 完全一致，微型包各 48 个张量均有限。
+- 五项门禁全部通过。若跳过本步，后续实现可能错误采用 1+weight 归一化、连续切片 RoPE 或错误的共享 KV 来源，并且缺少可重复的逐层数值参考。
+
+## **3. 具体怎么干的（按执行顺序逐项记录）**
+
+### **3.1 环境复核和六项官方公式实测**
+
+- **目的**：以当前安装版本的程序行为确定公式。Forward Hook 是在 PyTorch 模块前向执行时读取输入或输出的回调。
+- **执行命令**：
+
+```bash
+cd /data/InfiniLM
+source scripts/gemma4/env_setup.sh
+git status -sb
+mx-smi > /data/.restore/step1_2_baseline.log
+python3 - <<'PY'
+import inspect
+import transformers.models.gemma4.modeling_gemma4 as m
+import transformers.models.gemma4.processing_gemma4 as p
+print(inspect.getfile(m), inspect.getfile(p))
+PY
+python3 -u scripts/gemma4/verify_hf_formulas.py \
+  --model-path "$GEMMA4_E2B_DIR" \
+  --output-json build/gemma4-step1.2/formulas.json \
+  > build/gemma4-step1.2/formulas-final.log 2>&1
+```
+
+- **涉及文件与改动说明**：新建 `scripts/gemma4/verify_hf_formulas.py`。测试 RMSNorm 的有参和无参版本、真实 E2B 的两种 RoPE、独立开启的 K=V 注意力、FP32/BF16 的 PLE、独立小型 MoE Router/Experts 和双支路合并、CausalLM 与 ConditionalGeneration 的 soft-cap。MoE 是每个 Token 选择部分专家计算的前馈网络，Router 决定专家编号与权重。独立 MoE 支路公式测试将注意力输出设为零以隔离前馈支路，完整 Golden 始终调用真实官方模型。
+- **关键参数与决策依据**：随机种子 20260404。实测输出 `ALL_6_FORMULAS_PASS`。以下公式中的 H 为文本隐藏维度，P 为每层 PLE 维度，D 为注意力头维度，R 为无参数 RMSNorm，N 为有参数 RMSNorm。
+
+官方模型文件实际路径如下。
+
+```text
+/opt/conda/lib/python3.12/site-packages/transformers/models/gemma4/modeling_gemma4.py
+/opt/conda/lib/python3.12/site-packages/transformers/models/gemma4/processing_gemma4.py
+/opt/conda/lib/python3.12/site-packages/transformers/modeling_rope_utils.py
+```
+
+| 项目 | 实测确认的精确公式与顺序 | 对应源码行号 |
+| --- | --- | --- |
+| RMSNorm | `u=FP32(x)`，`r=u*pow(mean(u²)+eps,-0.5)`。有参版本 `cast_input(r*FP32(weight))`，无参版本 `cast_input(r)`。直接乘 weight，eps 在均方之后相加。 | modeling_gemma4.py 196–214，重点 205–214 |
+| Proportional RoPE | `n=floor(partial*D/2)`，前 n 个频率 `theta^(-2i/D)/factor`，剩余频率置零。复制频率形成两半，`x*cos + concat(-x_second,x_first)*sin`。E2B 滑窗 D=256、theta=10000，旋转全部维度；全局 D=512、theta=1000000、partial=0.25，旋转 `[0,64)` 和 `[256,320)`，其余维度保持不变。分母仍是 D=512。 | modeling_gemma4.py 761–787、1070–1138；modeling_rope_utils.py 194–267 |
+| attention_k_eq_v | `rawK=k_proj(x)`；V 取 `R(rawK)`，无参数且在 K 加权归一化和 RoPE 之前；K 取 `RoPE(N(rawK))`。独立官方模块实测开启全局 K=V 时 v_proj=None。E2B 配置本身为 false。 | modeling_gemma4.py 1141–1188、1190–1251，重点 1214–1225 |
+| PLE | 词表分量 `I=reshape(E_layer[id]*cast_weight_dtype(sqrt(P)))`。上下文分量 `C=N(reshape(W*x/sqrt(H)))`。合并 `(I+C)/sqrt(2)`，I 缺省时仅返回 C。主词嵌入同样先将 sqrt(H) 转成权重数据类型再相乘。E2B H=1536、P=256，PLE 词表缩放为 16。FP32 与 BF16 小张量均断言。 | modeling_gemma4.py 1421–1432、1544–1591、1705–1749、1751–1784 |
+| Router 与 Dense+MoE | `r=R(x)*scale/sqrt(H)`；`p=softmax(Wr,FP32)`；先 Top-K，再 `w=p_top/sum(p_top)*per_expert_scale[top]`。因此乘专家缩放后不要求总和仍为 1。令 h 为注意力残差后的状态，则 Dense=`N1(MLP(Npre(h)))`，MoE=`N2(Experts(Npre2(h),Router(h)))`，结果 `h+Npost(Dense+MoE)`。Router 输入是 h，不是 Dense 的 pre-norm 输出。专家内部为 `down(act(gate)*up)` 并按 w 累加。 | modeling_gemma4.py 1254–1291、1294–1328、1360–1418，重点 1390–1405 |
+| final_logit_softcapping | 先 lm_head，再严格依次 `logits/cap`、tanh、`*cap`，之后进入 loss 或输出。E2B cap=30。该处没有 FP32 上转，lm_head 为 BF16 时 soft-cap 仍为 BF16；FP32 时保持 FP32。 | modeling_gemma4.py 1862–1937、2615–2705，重点 2686–2690 |
+
+### **3.2 单文件与分片权重头部只读审计**
+
+- **目的**：校验原始权重和异构层配置，不加载权重本体。safetensors 是包含 JSON 文件头和连续张量数据区的权重格式。
+- **执行命令**：
+
+```bash
+cd /data/InfiniLM
+source scripts/gemma4/env_setup.sh
+python3 scripts/gemma4/audit_weights_and_configs.py \
+  --model-path "$GEMMA4_E2B_DIR" --assert-e2b \
+  --output-json build/gemma4-step1.2/audit.json \
+  > build/gemma4-step1.2/audit.log
+python3 tests/gemma4/test_step1_2_tools.py
+```
+
+- **涉及文件与改动说明**：新建 `audit_weights_and_configs.py` 与 `test_step1_2_tools.py`。审计程序不导入 torch 或 safetensors，只读取 8 字节长度、头部 JSON 与 config/index。检查每个键的 dtype/shape/偏移字节、重叠和间隙、实际文件大小。存在 index 时按 weight_map 拉齐分片元数据，不把单文件名写死到分片逻辑。测试构造真实格式的单文件与双分片，分别验证截断和额外尾部字节被拒绝。
+- **关键参数与决策依据**：下表为本次正式运行结果。
+
+| 项目 | 实测结果 |
+| --- | --- |
+| raw_safetensors_weights | 2011 |
+| 按 dtype 分类 | {'BF16': 2011} |
+| 0d_scalar_count | 928 |
+| 3d_expert_count / GiB | 0 / 0.0 |
+| total_bf16_bytes_gib | 9.542664473876357 |
+| header_len | 263952 |
+| max_data_end | 10246357958 |
+| 实际文件字节数 | 10246621918 |
+| 大小等式 | 8 + 263952 + 10246357958 = 10246621918 |
+| 审计耗时（秒） | 0.007985856151208282 |
+
+预计算缓冲按后续实现的明确规划估算为两种文本层各一份 BF16 cos/sin 全头宽表，长度采用 config.max_position_embeddings=131072。共 4 个缓冲、402653184 字节（0.375 GiB），与原始权重合计 2015 项、9.917664473876357 GiB。此估算不表示 HF 实际常驻四张大表，HF 在前向中按需计算 cos/sin。KV 缓存、激活、视觉和音频临时工作区不计入只读表规划。
+
+实测 `tie_word_embeddings=true`、`vision_config_is_null=false`、`audio_config_is_null=false`。E2B 第 13、14 层分别保存滑窗和全局共享 KV，第 15 层开始复用。
+
+下表由实际 config.json 的解析结果生成，层号从 0 计数。
+
+| layer | layer_type | sliding_window | head_dim | partial_rotary_factor | attention_k_eq_v | is_kv_shared | per_layer_input_dim | enable_moe_block |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 0 | sliding_attention | 512 | 256 | 1.0 | false | false | 256 | false |
+| 1 | sliding_attention | 512 | 256 | 1.0 | false | false | 256 | false |
+| 2 | sliding_attention | 512 | 256 | 1.0 | false | false | 256 | false |
+| 3 | sliding_attention | 512 | 256 | 1.0 | false | false | 256 | false |
+| 4 | full_attention | none | 512 | 0.25 | false | false | 256 | false |
+| 5 | sliding_attention | 512 | 256 | 1.0 | false | false | 256 | false |
+| 6 | sliding_attention | 512 | 256 | 1.0 | false | false | 256 | false |
+| 7 | sliding_attention | 512 | 256 | 1.0 | false | false | 256 | false |
+| 8 | sliding_attention | 512 | 256 | 1.0 | false | false | 256 | false |
+| 9 | full_attention | none | 512 | 0.25 | false | false | 256 | false |
+| 10 | sliding_attention | 512 | 256 | 1.0 | false | false | 256 | false |
+| 11 | sliding_attention | 512 | 256 | 1.0 | false | false | 256 | false |
+| 12 | sliding_attention | 512 | 256 | 1.0 | false | false | 256 | false |
+| 13 | sliding_attention | 512 | 256 | 1.0 | false | false | 256 | false |
+| 14 | full_attention | none | 512 | 0.25 | false | false | 256 | false |
+| 15 | sliding_attention | 512 | 256 | 1.0 | false | true | 256 | false |
+| 16 | sliding_attention | 512 | 256 | 1.0 | false | true | 256 | false |
+| 17 | sliding_attention | 512 | 256 | 1.0 | false | true | 256 | false |
+| 18 | sliding_attention | 512 | 256 | 1.0 | false | true | 256 | false |
+| 19 | full_attention | none | 512 | 0.25 | false | true | 256 | false |
+| 20 | sliding_attention | 512 | 256 | 1.0 | false | true | 256 | false |
+| 21 | sliding_attention | 512 | 256 | 1.0 | false | true | 256 | false |
+| 22 | sliding_attention | 512 | 256 | 1.0 | false | true | 256 | false |
+| 23 | sliding_attention | 512 | 256 | 1.0 | false | true | 256 | false |
+| 24 | full_attention | none | 512 | 0.25 | false | true | 256 | false |
+| 25 | sliding_attention | 512 | 256 | 1.0 | false | true | 256 | false |
+| 26 | sliding_attention | 512 | 256 | 1.0 | false | true | 256 | false |
+| 27 | sliding_attention | 512 | 256 | 1.0 | false | true | 256 | false |
+| 28 | sliding_attention | 512 | 256 | 1.0 | false | true | 256 | false |
+| 29 | full_attention | none | 512 | 0.25 | false | true | 256 | false |
+| 30 | sliding_attention | 512 | 256 | 1.0 | false | true | 256 | false |
+| 31 | sliding_attention | 512 | 256 | 1.0 | false | true | 256 | false |
+| 32 | sliding_attention | 512 | 256 | 1.0 | false | true | 256 | false |
+| 33 | sliding_attention | 512 | 256 | 1.0 | false | true | 256 | false |
+| 34 | full_attention | none | 512 | 0.25 | false | true | 256 | false |
+
+### **3.3 生成离线确定性评测集**
+
+- **目的**：生成可重建的高区分度输入，不下载图像或音频。
+- **执行命令**：
+
+```bash
+cd /data/InfiniLM
+source scripts/gemma4/env_setup.sh
+python3 scripts/gemma4/build_deterministic_benchmarks.py \
+  --manifest build/gemma4-step1.2/bench1.json
+python3 scripts/gemma4/build_deterministic_benchmarks.py \
+  --manifest build/gemma4-step1.2/bench2.json
+cmp build/gemma4-step1.2/bench1.json build/gemma4-step1.2/bench2.json
+```
+
+- **涉及文件与改动说明**：新建生成脚本和三个 JSON 索引。图片只用 PIL.ImageDraw 绘制，数字与 A/B 字形由固定像素矩阵组成，不依赖系统字体。V15–V18 使用 14 像素细网格。V19/V20 与 V21/V22 的多图用例复用 22 张 PNG，不额外生成图片。音频用 numpy 数学函数和固定种子生成，保存 float32 NPY 及 IEEE_FLOAT 格式的单声道 WAV，采样率固定 16000 Hz，未使用外部媒体。
+- **关键参数与决策依据**：seed=20260404。20 条文本按事实科学、代码、数学、双语和严格格式各 4 条分组。视觉覆盖 70/140/280/560/1120 预算，极端长宽比、细节、多图与多轮。音频边界点数为 160、399/400/401、559/560/561、1599/1600/1601，另含静音、弱噪声、冲激、扫频、4 条 E2E 与 480000 点长音频。E2E 表示处理器到生成结果的端到端测试。
+
+```text
+BENCHMARKS_READY {"json":3,"png":22,"audio_groups":19,"total_files":63,"seed":20260404}
+ALL_63_FILE_HASHES_IDENTICAL
+```
+
+官方预算控制为 `processor_kwargs.images_kwargs.max_soft_tokens`。预算是上限，实际有效 Token 数受长宽比、16 像素 patch 和 3×3 池化影响，不应把上限直接当产出数。
+
+V12 原始 PNG 始终是宽192×高1344。官方自动缩放在默认预算280时产264，在预算1120时产1056，均不等于1008。当前处理器只接受70/140/280/560/1120，不能把预算伪设为1008。最终显式使用 `max_soft_tokens=1120`、输入时最近邻等比放大3倍至576×4032、`do_resize=false`，官方处理器和真实 vision_tower 均产出1008个有效Token。转换策略完整存入 vision_22.json 的 V12 preprocess 字段，未改官方代码。
+
+30秒音频输入480000点，官方前端和 audio_tower 实测产750个Token。前端边界用单元素批次传入，显式 `padding=false,pad_to_multiple_of=None,max_length=None,truncation=false`，避免补齐掩盖临界点。前端特征数量依次为0、2、2、2、3、3、3、9、9、10、99、99、99、199帧，特征维度128。
+
+### **3.4 官方逐层 Golden 导出与确定性修复**
+
+- **目的**：取得实际模型的中间张量、完整生成 Token 与逐步 Top-5。
+- **执行命令**：
+
+```bash
+cd /data/InfiniLM
+source scripts/gemma4/env_setup.sh
+# 初始 SDPA 两轮实测，比较失败记录保存在 compare-initial.log。
+python3 -u scripts/gemma4/dump_hf_golden.py --model-path "$GEMMA4_E2B_DIR" \
+  --output-dir artifacts/gemma4_golden/E2B --attn-implementation sdpa --dtype bfloat16
+python3 -u scripts/gemma4/dump_hf_golden.py --model-path "$GEMMA4_E2B_DIR" \
+  --output-dir artifacts/gemma4_golden/E2B_repeat --attn-implementation sdpa --dtype bfloat16
+# 修复后执行统一验收，正式目录由 eager 两轮结果替换。
+bash scripts/gemma4/validate_step1_2.sh > build/gemma4-step1.2/validation.log 2>&1
+```
+
+- **涉及文件与改动说明**：新建 `hf_common.py`、`dump_hf_golden.py`、`validate_step1_2.py` 和 shell 验收入口。共享模块严格使用 AutoProcessor.apply_chat_template(messages,tokenize=True,add_generation_prompt=True,return_dict=True)，额外处理参数放 processor_kwargs。全部前向和生成位于 torch.inference_mode 中。Hook 只观察官方真实执行，在离开采集阶段时撤销。支持单文件及分片官方加载，支持 eager/sdpa、BF16/FP32、device 和输出目录参数。后续无音频或视觉塔的型号会记录 skipped_cases，E2B 本次没有跳过用例。
+- **关键参数与决策依据**：正式导出使用 eager、BF16、cuda:0，do_sample=false、num_beams=1，常规 max_new_tokens=16，长音频24，正常 EOS 可提前结束。关闭 TF32 和 cuDNN benchmark，开启确定性算法与 cuDNN deterministic，设置 CUBLAS_WORKSPACE_CONFIG=:4096:8。验收入口在首次 GPU 分配前设置 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True。
+
+音频塔在此版本只支持 eager，选择 sdpa 时仅文本与视觉使用 sdpa，音频固定 eager。初始 SDPA 两轮仅长音频在第8个生成Token开始分歧，46个其他用例一致，确定性门禁按失败处理。最终换用 eager 后47个用例全部一致，Top-5完整记录和塔输出SHA-256也一致。最初分歧的具体底层算子未完全定位，不归因于某一个已证实的音频算子。两份失败产物留在 `artifacts/gemma4_golden/sdpa_failed_comparison/`，均不入Git。
+
+短文本探针长度 S=16，记录层0、4、13、14、15，覆盖embed_tokens、PLE词表分量、上下文投影与归一化、PLE合并、q_norm/k_norm/v_norm、rope_q/rope_k、attention_v、attn_out、层输出、soft-cap前后logits，以及独立真实视觉/音频塔输出。共享层15没有自己的k_norm/v_norm，保存它实际接收的共享rope_k和attention_v，不虚构模块。E2B没有MoE，独立公式测试已覆盖MoE，未来启用时自动采集选中层router_topk。
+
+| 正式产物 | 字节数 |
+| --- | --- |
+| golden_audio_frontend_E2B.safetensors | 279035 |
+| golden_micro_E2B.safetensors | 20065112 |
+| golden_suite_E2B.json | 950581 |
+
+正式 eager GPU 峰值分配为 21.258722782 GiB，两个微型包各含48个张量。
+
+suite包含完整prompt_token_ids、完整token_ids、新生成token_ids、解码文本、每步Top-5值、词表编号和BF16 16位十六进制值。FP32运行时十六进制字段表示将Top-5值转换到BF16后的位表示。14个前端用例包含数值摘要，完整特征与mask另存前端safetensors，避免将数值压成不可复用的文本。
+
+### **3.5 日志、忽略规则与 GitHub 备份**
+
+- **目的**：仅提交通用代码、三个索引和累计工作记录。
+- **执行命令**：
+
+```bash
+cd /data/InfiniLM
+source scripts/gemma4/env_setup.sh
+git check-ignore artifacts/gemma4_benchmarks/V12.png \
+  artifacts/gemma4_benchmarks/A_LONG_30S.wav \
+  artifacts/gemma4_benchmarks/A_LONG_30S.npy \
+  artifacts/gemma4_golden/E2B/golden_micro_E2B.safetensors
+git diff --check
+git add .gitignore scripts/gemma4/audit_weights_and_configs.py \
+  scripts/gemma4/verify_hf_formulas.py scripts/gemma4/build_deterministic_benchmarks.py \
+  scripts/gemma4/hf_common.py scripts/gemma4/dump_hf_golden.py \
+  scripts/gemma4/validate_step1_2.py scripts/gemma4/validate_step1_2.sh \
+  tests/gemma4/test_step1_2_tools.py tests/gemma4/benchmarks worklogs/WORKLOG.md
+git diff --cached --check
+git diff --cached --name-status
+git commit -m "feat(gemma4): audit official formulas and export deterministic HF golden"
+git push origin feat/gemma4-metax
+git rev-parse HEAD
+git ls-remote origin refs/heads/feat/gemma4-metax
+```
+
+- **涉及文件与改动说明**：.gitignore 放行三个指定JSON，shell脚本已有 `/scripts/gemma4/*.sh` 例外规则。worklogs/WORKLOG.md 保留所有旧记录，追加本步七节内容与顶部目录项。源码与日志一起提交后，再回填本步源码提交号并提交目录表。
+- **关键参数与决策依据**：不暂存PNG、WAV、NPY、safetensors、build或artifacts产物，上传后比对本地与远端HEAD。没有修改模型权重、SDK、PyTorch或Transformers。
+
+## **4. 文件变更清单**
+
+| 文件路径 | 操作类型（新建/修改/删除） | 作用说明 |
+| ----- | -------------- | ---- |
+| scripts/gemma4/verify_hf_formulas.py | 新建 | 六类公式的官方模块数值断言与来源定位 |
+| scripts/gemma4/audit_weights_and_configs.py | 新建 | 只读头部、分片、文件完整性与逐层配置对账 |
+| scripts/gemma4/build_deterministic_benchmarks.py | 新建 | 离线可重建的图像、波形和索引 |
+| scripts/gemma4/hf_common.py | 新建 | 离线处理器输入与设备传输 |
+| scripts/gemma4/dump_hf_golden.py | 新建 | Hook微型包、完整贪婪输出与前端特征 |
+| scripts/gemma4/validate_step1_2.py | 新建 | 两轮序列、有限值、位表示、Token数与显存门禁 |
+| scripts/gemma4/validate_step1_2.sh | 新建 | 一条命令执行全部检查及双轮导出 |
+| tests/gemma4/test_step1_2_tools.py | 新建 | 单文件、分片、截断与额外尾部真实格式测试 |
+| tests/gemma4/benchmarks/prompts_20.json | 新建 | 20条文本索引 |
+| tests/gemma4/benchmarks/vision_22.json | 新建 | 22组视觉、多图多轮及V12处理参数 |
+| tests/gemma4/benchmarks/audio_cases.json | 新建 | 19组音频、精确采样点和float32路径 |
+| .gitignore | 修改 | 放行三个JSON，保留二进制产物忽略规则 |
+| worklogs/WORKLOG.md | 修改 | 追加本步与总览表 |
+
+## **5. 验收测试与定量门禁核对**
+
+- **验证命令**：
+
+```bash
+cd /data/InfiniLM
+source scripts/gemma4/env_setup.sh
+bash scripts/gemma4/validate_step1_2.sh
+python3 scripts/gemma4/validate_step1_2.py \
+  --first artifacts/gemma4_golden/E2B \
+  --second artifacts/gemma4_golden/E2B_repeat \
+  --baseline build/gemma4-step1.2/baseline.log
+python3 -m pip check
+```
+
+- **门禁核对表**：
+
+| 序号 | 验收项 | 目标标准 | 实测结果（附关键原始输出） | 结论 |
+| -- | --- | ---- | ------------- | ----------- |
+| 1 | 官方公式 | 6项全部断言 | ALL_6_FORMULAS_PASS | PASS |
+| 2 | 权重只读审计 | <0.5秒，928标量，零截断 | 0.007985856秒，928，9.542664474 GiB，exact_size=true | PASS |
+| 3 | 离线确定性与软Token | 63文件两次摘要一致；1008/750 | 63/63一致，V12=1008，A_LONG_30S=750 | PASS |
+| 4 | Golden确定性与有限值 | 47用例Token一致，微型张量无NaN/Inf | 47/47一致，746个生成Token，两包各48个有限张量 | PASS |
+| 5 | 显存归零 | 偏差≤2 MiB | 860→860 MiB，偏差0 MiB，无GPU进程 | PASS |
+
+```text
+STEP_1_2_ALL_5_GATES_PASS
+No broken requirements found.
+```
+
+额外检查两轮Top-5记录和塔输出字节摘要均一致。小型单文件/分片截断测试输出 `HEADER_SINGLE_SHARD_TRUNCATION_TRAILING_TESTS_PASS`。当前验收实际执行E2B BF16/eager，其他模型、FP32整模、后续31B的SDPA显存峰值尚未实跑。脚本支持这些参数，无法据本步保证更大模型一定可装入单卡。
+
+## **6. 遇到的问题与解决记录**
+
+- **报错现象**：直接给整模传入sdpa时，Gemma4AudioModel报不支持scaled_dot_product_attention。
+- **直接原因**：当前官方音频塔只实现eager局部块注意力。
+- **处理方法**：使用分子配置的attention映射，文本/视觉接受CLI选择，音频固定eager，真实音频塔通过750 Token检查。
+
+- **报错现象**：前端直接传一维numpy波形报 `cannot select an axis to squeeze out which has size not equal to one`。
+- **直接原因**：该版本前端对单条一维输入和批次列表走不同的形状处理，直接调用的维度不符合其转置后约定。
+- **处理方法**：传 `[waveform]` 单元素批次，边界评测关闭补齐，14组真实特征全部保存，包括160点的合法零帧结果。
+
+- **报错现象**：处理器警告参数应放在processor_kwargs。
+- **直接原因**：Transformers 5.24.1的聊天模板接口调整了转交参数的位置。
+- **处理方法**：将return_tensors、images_kwargs、audio_kwargs统一放入processor_kwargs，再重建并校验63个文件和全部输入。
+
+- **报错现象**：V12在支持的预算下自动缩放不能产出1008 Token，280为264、1120为1056。
+- **直接原因**：该版按长宽比缩放后将边长向下取为48的整数倍，预算为上限。
+- **处理方法**：保持原PNG尺寸不变，输入时最近邻等比3倍、do_resize=false、max_soft_tokens=1120。实际处理器和塔均输出1008，明确记录这项预处理选择。
+
+- **报错现象**：初始SDPA两轮仅A_LONG_30S在第8个生成Token开始不同，比较程序报AssertionError。
+- **直接原因**：当前MACA/Transformers组合在该执行路径未达到逐Token确定性，具体底层算子尚未完全定位。
+- **处理方法**：保留失败产物，正式切换eager并开启cuDNN deterministic。两次完整独立进程导出后47个用例、746个生成Token完全一致，Top-5和塔摘要也一致。不能把本次eager通过宣称为SDPA已通过。
+
+## **7. 下一步衔接**
+
+- **已就绪的输出物**：三个可提交评测索引、完整确定性生成器、六类公式断言、通用头部审计、E2B逐层Golden和两轮suite。远端正式结果目录为 `/data/InfiniLM/artifacts/gemma4_golden/E2B/`，重复验证目录为 `E2B_repeat/`。原Step 1.1能力和模型原始文件保持不变。
+- **下一步计划**：Step 1.3尚未执行。下一步实现应先复用本步公式与Golden比较，特别保持BF16舍入、全局RoPE非连续旋转区域、PLE缩放和共享KV复用顺序。E4B/31B/26B-A4B尚未下载或运行。

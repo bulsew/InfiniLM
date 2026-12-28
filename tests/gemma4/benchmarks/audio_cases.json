@@ -1,0 +1,203 @@
+{
+  "cases": [
+    {
+      "channels": 1,
+      "dtype": "float32",
+      "id": "A_FE_01",
+      "kind": "frontend_boundary",
+      "npy": "artifacts/gemma4_benchmarks/A_FE_01.npy",
+      "samples": 160,
+      "sampling_rate": 16000,
+      "wav": "artifacts/gemma4_benchmarks/A_FE_01.wav"
+    },
+    {
+      "channels": 1,
+      "dtype": "float32",
+      "id": "A_FE_02",
+      "kind": "frontend_boundary",
+      "npy": "artifacts/gemma4_benchmarks/A_FE_02.npy",
+      "samples": 399,
+      "sampling_rate": 16000,
+      "wav": "artifacts/gemma4_benchmarks/A_FE_02.wav"
+    },
+    {
+      "channels": 1,
+      "dtype": "float32",
+      "id": "A_FE_03",
+      "kind": "frontend_boundary",
+      "npy": "artifacts/gemma4_benchmarks/A_FE_03.npy",
+      "samples": 400,
+      "sampling_rate": 16000,
+      "wav": "artifacts/gemma4_benchmarks/A_FE_03.wav"
+    },
+    {
+      "channels": 1,
+      "dtype": "float32",
+      "id": "A_FE_04",
+      "kind": "frontend_boundary",
+      "npy": "artifacts/gemma4_benchmarks/A_FE_04.npy",
+      "samples": 401,
+      "sampling_rate": 16000,
+      "wav": "artifacts/gemma4_benchmarks/A_FE_04.wav"
+    },
+    {
+      "channels": 1,
+      "dtype": "float32",
+      "id": "A_FE_05",
+      "kind": "frontend_boundary",
+      "npy": "artifacts/gemma4_benchmarks/A_FE_05.npy",
+      "samples": 559,
+      "sampling_rate": 16000,
+      "wav": "artifacts/gemma4_benchmarks/A_FE_05.wav"
+    },
+    {
+      "channels": 1,
+      "dtype": "float32",
+      "id": "A_FE_06",
+      "kind": "frontend_boundary",
+      "npy": "artifacts/gemma4_benchmarks/A_FE_06.npy",
+      "samples": 560,
+      "sampling_rate": 16000,
+      "wav": "artifacts/gemma4_benchmarks/A_FE_06.wav"
+    },
+    {
+      "channels": 1,
+      "dtype": "float32",
+      "id": "A_FE_07",
+      "kind": "frontend_boundary",
+      "npy": "artifacts/gemma4_benchmarks/A_FE_07.npy",
+      "samples": 561,
+      "sampling_rate": 16000,
+      "wav": "artifacts/gemma4_benchmarks/A_FE_07.wav"
+    },
+    {
+      "channels": 1,
+      "dtype": "float32",
+      "id": "A_FE_08",
+      "kind": "frontend_boundary",
+      "npy": "artifacts/gemma4_benchmarks/A_FE_08.npy",
+      "samples": 1599,
+      "sampling_rate": 16000,
+      "wav": "artifacts/gemma4_benchmarks/A_FE_08.wav"
+    },
+    {
+      "channels": 1,
+      "dtype": "float32",
+      "id": "A_FE_09",
+      "kind": "frontend_boundary",
+      "npy": "artifacts/gemma4_benchmarks/A_FE_09.npy",
+      "samples": 1600,
+      "sampling_rate": 16000,
+      "wav": "artifacts/gemma4_benchmarks/A_FE_09.wav"
+    },
+    {
+      "channels": 1,
+      "dtype": "float32",
+      "id": "A_FE_10",
+      "kind": "frontend_boundary",
+      "npy": "artifacts/gemma4_benchmarks/A_FE_10.npy",
+      "samples": 1601,
+      "sampling_rate": 16000,
+      "wav": "artifacts/gemma4_benchmarks/A_FE_10.wav"
+    },
+    {
+      "channels": 1,
+      "dtype": "float32",
+      "id": "A_FE_11",
+      "kind": "silence",
+      "npy": "artifacts/gemma4_benchmarks/A_FE_11.npy",
+      "samples": 16000,
+      "sampling_rate": 16000,
+      "wav": "artifacts/gemma4_benchmarks/A_FE_11.wav"
+    },
+    {
+      "channels": 1,
+      "dtype": "float32",
+      "id": "A_FE_12",
+      "kind": "tiny_noise",
+      "npy": "artifacts/gemma4_benchmarks/A_FE_12.npy",
+      "samples": 16000,
+      "sampling_rate": 16000,
+      "wav": "artifacts/gemma4_benchmarks/A_FE_12.wav"
+    },
+    {
+      "channels": 1,
+      "dtype": "float32",
+      "id": "A_FE_13",
+      "kind": "unit_impulse_at_800",
+      "npy": "artifacts/gemma4_benchmarks/A_FE_13.npy",
+      "samples": 16000,
+      "sampling_rate": 16000,
+      "wav": "artifacts/gemma4_benchmarks/A_FE_13.wav"
+    },
+    {
+      "channels": 1,
+      "dtype": "float32",
+      "id": "A_FE_14",
+      "kind": "linear_chirp_100_7500",
+      "npy": "artifacts/gemma4_benchmarks/A_FE_14.npy",
+      "samples": 32000,
+      "sampling_rate": 16000,
+      "wav": "artifacts/gemma4_benchmarks/A_FE_14.wav"
+    },
+    {
+      "channels": 1,
+      "dtype": "float32",
+      "id": "A_E2E_01",
+      "kind": "two_tones",
+      "npy": "artifacts/gemma4_benchmarks/A_E2E_01.npy",
+      "prompt": "描述这段合成音频中的音高变化、节奏和静音，不要臆造说话内容。",
+      "samples": 32000,
+      "sampling_rate": 16000,
+      "wav": "artifacts/gemma4_benchmarks/A_E2E_01.wav"
+    },
+    {
+      "channels": 1,
+      "dtype": "float32",
+      "id": "A_E2E_02",
+      "kind": "dtmf",
+      "npy": "artifacts/gemma4_benchmarks/A_E2E_02.npy",
+      "prompt": "描述这段合成音频中的音高变化、节奏和静音，不要臆造说话内容。",
+      "samples": 40000,
+      "sampling_rate": 16000,
+      "wav": "artifacts/gemma4_benchmarks/A_E2E_02.wav"
+    },
+    {
+      "channels": 1,
+      "dtype": "float32",
+      "id": "A_E2E_03",
+      "kind": "vowel_formants",
+      "npy": "artifacts/gemma4_benchmarks/A_E2E_03.npy",
+      "prompt": "描述这段合成音频中的音高变化、节奏和静音，不要臆造说话内容。",
+      "samples": 48000,
+      "sampling_rate": 16000,
+      "wav": "artifacts/gemma4_benchmarks/A_E2E_03.wav"
+    },
+    {
+      "channels": 1,
+      "dtype": "float32",
+      "id": "A_E2E_04",
+      "kind": "pulse_rhythm",
+      "npy": "artifacts/gemma4_benchmarks/A_E2E_04.npy",
+      "prompt": "描述这段合成音频中的音高变化、节奏和静音，不要臆造说话内容。",
+      "samples": 64000,
+      "sampling_rate": 16000,
+      "wav": "artifacts/gemma4_benchmarks/A_E2E_04.wav"
+    },
+    {
+      "channels": 1,
+      "dtype": "float32",
+      "duration_seconds": 30.0,
+      "id": "A_LONG_30S",
+      "kind": "long_30s",
+      "npy": "artifacts/gemma4_benchmarks/A_LONG_30S.npy",
+      "prompt": "概括这段30秒合成音频的扫频、谐波音阶和静音段。",
+      "samples": 480000,
+      "sampling_rate": 16000,
+      "wav": "artifacts/gemma4_benchmarks/A_LONG_30S.wav"
+    }
+  ],
+  "sampling_rate": 16000,
+  "seed": 20260404,
+  "wav_format": "IEEE_FLOAT (3), mono float32 little-endian"
+}

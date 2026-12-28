@@ -62,3 +62,8 @@ logs/
 !/scripts/gemma4/*.sh
 *.so
 *.so.*
+
+# Step 1.2 offline benchmark indexes
+!/tests/gemma4/benchmarks/prompts_20.json
+!/tests/gemma4/benchmarks/vision_22.json
+!/tests/gemma4/benchmarks/audio_cases.json
