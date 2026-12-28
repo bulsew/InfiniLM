@@ -1,0 +1,153 @@
+#include "gemma4_common_kernels.h"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <stdexcept>
+
+namespace gemma4 {
+namespace {
+constexpr unsigned kBlock = 256;
+static_assert(kBlock % kMetaXWavefrontSize == 0);
+static_assert((kBlock & (kBlock - 1)) == 0);
+
+unsigned blocks(std::size_t n) {
+    return static_cast<unsigned>(std::min<std::size_t>(1 + (n - 1) / kBlock, 4096));
+}
+void require_buffers(const void *x, const void *y, std::size_t n) {
+    if (n && (!x || !y)) throw std::invalid_argument("Gemma4 requires non-null device buffers");
+}
+void require_cap(float cap) {
+    if (!(cap > 0.0F) || !std::isfinite(cap))
+        throw std::invalid_argument("Gemma4 softcap requires finite cap > 0");
+}
+std::size_t embedding_extent(std::size_t tokens, int vocab, int hidden) {
+    if (vocab <= 0 || hidden <= 0 || tokens > std::numeric_limits<std::size_t>::max() / hidden)
+        throw std::invalid_argument("Gemma4 embedding requires positive dimensions without overflow");
+    return tokens * hidden;
+}
+
+__global__ void gemma4_softcap_bf16_kernel(const gemma4_bf16 *x, gemma4_bf16 *y,
+                                         std::size_t n, float cap) {
+    for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < n; i += static_cast<std::size_t>(blockDim.x) * gridDim.x) {
+        // HF executes three BF16 tensor operations, each rounding separately.
+        const float divided = bf16_to_f32(f32_to_bf16(bf16_to_f32(x[i]) / cap));
+        const float activated = bf16_to_f32(f32_to_bf16(tanhf(divided)));
+        y[i] = f32_to_bf16(activated * cap);
+    }
+}
+__global__ void gemma4_softcap_f32_kernel(const float *x, float *y,
+                                        std::size_t n, float cap) {
+    // PyTorch's scalar division kernel multiplies by the FP32 reciprocal.
+    const float inverse_cap = 1.0F / cap;
+    for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < n; i += static_cast<std::size_t>(blockDim.x) * gridDim.x)
+        y[i] = tanhf(x[i] * inverse_cap) * cap;
+}
+__global__ void gemma4_clamp_0d_tensor_bf16_kernel(
+        const gemma4_bf16 *x, const gemma4_bf16 *d_min_1d,
+        const gemma4_bf16 *d_max_1d, gemma4_bf16 *y, std::size_t n) {
+    const float lower = d_min_1d ? bf16_to_f32(d_min_1d[0]) : -INFINITY;
+    const float upper = d_max_1d ? bf16_to_f32(d_max_1d[0]) : INFINITY;
+    for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < n; i += static_cast<std::size_t>(blockDim.x) * gridDim.x) {
+        float value = bf16_to_f32(x[i]);
+        // Preserve NaNs and original bits (including signed zero) when in range.
+        // Apply min then max: torch.clamp(min > max) returns max.
+        if (value < lower || isnan(lower)) value = lower;
+        if (value > upper || isnan(upper)) value = upper;
+        y[i] = f32_to_bf16(value);
+    }
+}
+__global__ void gemma4_rmsnorm_bf16_kernel(
+        const gemma4_bf16 *x, const gemma4_bf16 *weight, gemma4_bf16 *y,
+        int num_rows, int hidden_dim, float eps) {
+    __shared__ float partial[kBlock];
+    for (std::size_t row = blockIdx.x; row < static_cast<std::size_t>(num_rows); row += gridDim.x) {
+        const std::size_t base = row * hidden_dim;
+        float sum = 0.0F;
+        for (std::size_t j = threadIdx.x; j < static_cast<std::size_t>(hidden_dim); j += kBlock) {
+            const float u = bf16_to_f32(x[base + j]);
+            const float square = u * u;
+            sum = sum + square;
+        }
+        partial[threadIdx.x] = sum;
+        __syncthreads();
+        for (unsigned step = kBlock / 2; step > 0; step >>= 1) {
+            if (threadIdx.x < step) partial[threadIdx.x] += partial[threadIdx.x + step];
+            __syncthreads();
+        }
+        const float inverse_rms = rsqrtf(partial[0] / hidden_dim + eps);
+        for (std::size_t j = threadIdx.x; j < static_cast<std::size_t>(hidden_dim); j += kBlock) {
+            float value = bf16_to_f32(x[base + j]) * inverse_rms;
+            if (weight) value = value * bf16_to_f32(weight[j]);
+            y[base + j] = f32_to_bf16(value);
+        }
+        // No thread may reuse partial[] until all threads have read the sum.
+        __syncthreads();
+    }
+}
+template<class Index>
+__global__ void gemma4_embedding_lookup_scaled_bf16_kernel(
+        const gemma4_bf16 *table, const Index *ids, gemma4_bf16 *y,
+        std::size_t n, int vocab, int hidden, gemma4_bf16 scale) {
+    for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < n; i += static_cast<std::size_t>(blockDim.x) * gridDim.x) {
+        const auto token = ids[i / hidden];
+        // Keep invalid IDs from causing an out-of-range memory read. Valid IDs
+        // are a caller precondition; no host readback or validation copy occurs.
+        y[i] = token >= 0 && token < vocab
+            ? f32_to_bf16(bf16_to_f32(table[static_cast<std::size_t>(token) * hidden + i % hidden]) * bf16_to_f32(scale))
+            : f32_to_bf16(0.0F);
+    }
+}
+} // namespace
+
+void softcap_bf16(const gemma4_bf16 *x, gemma4_bf16 *y, std::size_t n,
+                  float cap, gemma4Stream_t stream) {
+    require_buffers(x, y, n); require_cap(cap);
+    if (n) gemma4_softcap_bf16_kernel<<<blocks(n), kBlock, 0, stream>>>(x, y, n, cap);
+    GEMMA4_CHECK_KERNEL_LAUNCH(stream, "gemma4_softcap_bf16_kernel");
+}
+void softcap_f32(const float *x, float *y, std::size_t n,
+                 float cap, gemma4Stream_t stream) {
+    require_buffers(x, y, n); require_cap(cap);
+    if (n) gemma4_softcap_f32_kernel<<<blocks(n), kBlock, 0, stream>>>(x, y, n, cap);
+    GEMMA4_CHECK_KERNEL_LAUNCH(stream, "gemma4_softcap_f32_kernel");
+}
+void clamp_0d_bf16(const gemma4_bf16 *x, const gemma4_bf16 *d_min,
+                   const gemma4_bf16 *d_max, gemma4_bf16 *y,
+                   std::size_t n, gemma4Stream_t stream) {
+    require_buffers(x, y, n);
+    if (!d_min && !d_max) throw std::invalid_argument("Gemma4 clamp requires at least one device bound");
+    if (n) gemma4_clamp_0d_tensor_bf16_kernel<<<blocks(n), kBlock, 0, stream>>>(x, d_min, d_max, y, n);
+    GEMMA4_CHECK_KERNEL_LAUNCH(stream, "gemma4_clamp_0d_tensor_bf16_kernel");
+}
+void rmsnorm_bf16(const gemma4_bf16 *x, const gemma4_bf16 *weight,
+                  gemma4_bf16 *y, int num_rows, int hidden_dim, float eps, gemma4Stream_t stream) {
+    if (num_rows <= 0 || hidden_dim <= 0 || !(eps > 0.0F) || !std::isfinite(eps))
+        throw std::invalid_argument("Gemma4 RMSNorm requires positive rows, hidden_dim and finite eps");
+    require_buffers(x, y, 1);
+    gemma4_rmsnorm_bf16_kernel<<<std::min(num_rows, 65535), kBlock, 0, stream>>>(x, weight, y, num_rows, hidden_dim, eps);
+    GEMMA4_CHECK_KERNEL_LAUNCH(stream, "gemma4_rmsnorm_bf16_kernel");
+}
+void embedding_scaled_bf16(const gemma4_bf16 *table, const int32_t *ids,
+                           gemma4_bf16 *y, std::size_t num_tokens,
+                           int vocab_size, int hidden_dim, gemma4Stream_t stream) {
+    const auto n = embedding_extent(num_tokens, vocab_size, hidden_dim);
+    require_buffers(table, y, n); require_buffers(ids, y, n);
+    const auto scale = f32_to_bf16(std::sqrt(static_cast<float>(hidden_dim)));
+    if (n) gemma4_embedding_lookup_scaled_bf16_kernel<<<blocks(n), kBlock, 0, stream>>>(table, ids, y, n, vocab_size, hidden_dim, scale);
+    GEMMA4_CHECK_KERNEL_LAUNCH(stream, "gemma4_embedding_lookup_scaled_bf16_kernel_i32");
+}
+void embedding_scaled_bf16(const gemma4_bf16 *table, const int64_t *ids,
+                           gemma4_bf16 *y, std::size_t num_tokens,
+                           int vocab_size, int hidden_dim, gemma4Stream_t stream) {
+    const auto n = embedding_extent(num_tokens, vocab_size, hidden_dim);
+    require_buffers(table, y, n); require_buffers(ids, y, n);
+    const auto scale = f32_to_bf16(std::sqrt(static_cast<float>(hidden_dim)));
+    if (n) gemma4_embedding_lookup_scaled_bf16_kernel<<<blocks(n), kBlock, 0, stream>>>(table, ids, y, n, vocab_size, hidden_dim, scale);
+    GEMMA4_CHECK_KERNEL_LAUNCH(stream, "gemma4_embedding_lookup_scaled_bf16_kernel_i64");
+}
+} // namespace gemma4

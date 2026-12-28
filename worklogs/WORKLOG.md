@@ -9,6 +9,7 @@
 | Step 1.1-R1 | 已完成 | 3a04c0f |
 | Step 1.2 | 已完成 | 9f52a48 |
 | Step 2.1 | 已完成 | 5759b64 |
+| Step 2.2 | 已完成 | 待回填源码提交 |
 
 ---
 
@@ -1340,3 +1341,262 @@ No broken requirements found.
 
 - **已就绪的输出物**：安装在 `/data/.infini/lib/libinfiniops.so` 的修复库、可自动应用和还原的独立补丁、实际设备算子测试及统一五项验收入口；定制 PyTorch 版本和 ABI 均保持原值。
 - **下一步计划**：`Step 2.2` 的具体工程内容以用户下一步要求为准；开始前加载 `env_setup.sh`，确认安装库、ABI=1、子模块干净并复用本步验收入口。本轮不开始未给定的下一步。
+
+---
+
+# **工作日志：Step 2.2 — Gemma 4 基础公共 MACA 核函数集**
+
+## **1. 基本信息**
+
+| 字段 | 内容 |
+| ---- | -------------------------------------- |
+| 所属阶段 | Phase 2（对应里程碑 M8） |
+| 执行状态 | 已完成 |
+| 运行环境 | x86_64 / MetaX C550，Wavefront=64，运行时可见显存65120 MiB / MACA 3.10.2.6 / mxcc 1.0.0，`-x maca` / Python 3.12.11 / PyTorch 2.10.0+metax3.10.2.6 / Transformers 5.24.1 / ABI=1 |
+| 前置依赖 | Step 2.1（确认已满足），源码5759b64、目录表9d53f91；沿用Step 1.2真实E2B权重和真值包 |
+
+## **2. 这一步干了什么（目标与结果摘要）**
+
+- MACA是当前MetaX设备的软件开发套件，`.maca`文件由其mxcc编译器编译。本步实现Soft-Cap、设备端标量Clamp、有参/无参RMSNorm及Scaled Embedding四组公共核函数和可复用C++接口。
+- Soft-Cap是限制数值范围的tanh变换；Clamp是按上下界裁剪元素的操作。本步按官方实际dtype顺序保留BF16中间舍入，Clamp直接从设备指针读取0-D标量，不把阈值复制回CPU。
+- RMSNorm是按最后一维平方均值归一化的操作。本步使用FP32求和、256线程及显式共享内存规约，支持空权重指针及不能整除线程块的隐藏维度。Scaled Embedding是查表后乘缩放系数的操作，缩放系数先转BF16。
+- 安装InfiniLM并真实读取模型权重和旧真值包完成对账；为缺少输入记录的Norm重放相同官方前向，确认原有输出逐比特匹配后采集输入。五项门禁及两套回归均通过，显存860→860 MiB。
+- 若缺少本步接口，后续公共核函数调用无法链接；若忽略Embedding和Soft-Cap的BF16中间舍入，真实真值对账会偏离；若把四维非连续布局直接传给连续指针接口，Norm会计算错误。本步未开始下一阶段完整模型接入。
+
+## **3. 具体怎么干的（按执行顺序逐项记录）**
+
+### **3.1 核实官方源码、真实权重及真值内容**
+
+- **目的**：锁定计算和舍入顺序，并确认哪些Norm输入需要补充采集。
+- **执行命令**：所有远程命令组都先执行环境恢复入口；测试内的`audit_formulas()`使用`inspect.getsourcelines`记录完整类源码与精确行号。
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  git status --short
+  cat AGENTS.md
+  cat csrc/models/gemma4/kernels/gemma4_maca_compat.h
+  cat xmake.lua
+  sed -n '308,340p' /opt/conda/lib/python3.12/site-packages/transformers/models/gemma4/modeling_gemma4.py
+  ```
+
+- **涉及文件与改动说明**：读取官方`modeling_gemma4.py`、真实`/data/models/gemma-4-E2B-it/model.safetensors`、`artifacts/gemma4_golden/E2B/golden_micro_E2B.safetensors`和`golden_suite_E2B.json`，这些文件均未修改。Safetensors是保存张量及其类型、形状的文件格式；本步通过其`safe_open`直接读取权重。
+- **关键参数与决策依据**：
+  - 官方源文件SHA-256：`69d847d13ee6fccfe7ee9621b45330b74890eff3b496ba0f210f577713992d6c`。
+  - 第1421–1432行Embedding：第1429行创建FP32缩放缓冲，第1432行先转为权重dtype，再与查表结果相乘。H=1536，sqrt(H)的FP32值约39.1918373，BF16值39.25；BF16是16位浮点格式，FP32是32位浮点格式。
+  - 第196–214行RMSNorm：第211行输入转FP32，第206行计算平方均值加eps，第208行用`pow(...,-0.5)`；第213行直接乘FP32权重，没有`+1`；第214行恢复输入dtype。无参路径跳过权重乘法。
+  - 第1920–1923行文本Soft-Cap：除cap、tanh、乘cap三次独立张量运算；真实logits是BF16，每次运算均有BF16舍入。文本cap=30。
+  - 第312–314行音频Q/K/V转FP32；第336–339行音频Soft-Cap按FP32执行同样三步。因此同时提供BF16与FP32入口，并测试cap=30/50。
+  - 第167–193行ClippableLinear：第179–182行以0-D FP32缓冲初始化阈值，当前真实checkpoint阈值dtype为BF16；第186行裁剪输入，第191行裁剪输出。接口另支持单边空指针。
+  - 真值包共48个张量；选中层为0、4、13、14、15。第15层复用KV，没有k_norm/v_norm模块，因此原真值中共有13项q/k/v Norm输出。
+
+### **3.2 实现公共核函数和C++发射接口**
+
+- **目的**：提供后续阶段直接复用的设备端计算接口。
+- **执行命令**：源码写入后由真实构建验证；检查了编译参数和新增文件的自动编译记录。
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  bash scripts/gemma4/build_infinilm.sh > build/gemma4-step2.2/build.log 2>&1
+  grep -n -E 'compiling.maca|ffp-contract|Successfully installed' build/gemma4-step2.2/validation-build.log
+  ```
+
+- **涉及文件与改动说明**：
+  - `csrc/models/gemma4/kernels/gemma4_common_kernels.h`（新建）：声明`softcap_bf16`、`softcap_f32`、`clamp_0d_bf16`、`rmsnorm_bf16`及INT32/INT64两个`embedding_scaled_bf16`重载；明确调用者提供连续设备缓冲、正确长度和流完成前的生命周期。
+  - `csrc/models/gemma4/kernels/gemma4_common_kernels.maca`（新建）：复用已有兼容头的BF16类型、RNE转换及受检宏。RNE是最近值且中点取偶数的舍入规则。BF16 Soft-Cap显式保留除法、tanh、乘法三处舍入；FP32分支先求float倒数再相乘，复现本机PyTorch标量除法结果。Clamp直接读`d_min[0]`/`d_max[0]`，支持上下界任一为空；RMSNorm只最终写回BF16，空权重跳过乘法；Embedding先把sqrt(H)转BF16，索引在设备端读取。
+  - `xmake.lua`（修改）：保留已有`.maca`通配编译，补齐公共头依赖并添加`-ffp-contract=off`，防止平方求和被隐式融合为不同舍入顺序。
+- **关键参数与决策依据**：线程块256，是Wavefront-64的4倍。元素核函数使用Grid-Stride循环，即线程按整个网格线程总数递增处理索引，最多4096块。RMSNorm使用`__shared__ float partial[256]`及每级`__syncthreads()`折半规约，最多65535块并循环处理行。六个发射位置末尾均调用`GEMMA4_CHECK_KERNEL_LAUNCH`，该宏检查发射错误，并在已有同步调试开关开启时检查执行错误。非法cap、维度、eps和无裁剪上下界均在主机元数据检查阶段抛出异常；阈值内容不复制回主机。Embedding有效ID范围是调用者前置条件，设备分支避免越界读取。HPCC/Mars无SDK，未执行实机验证。
+
+### **3.3 接入Python并采集可核对的真实Norm输入**
+
+- **目的**：从Python传入真实设备指针，且不伪造旧真值包中不存在的Norm输入。
+- **执行命令**：
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  mx-smi > build/gemma4-step2.2/baseline-smi.log
+  env LD_PRELOAD="$PWD/build/gemma4-step2.1/libstep21_copy_guard.so${LD_PRELOAD:+:$LD_PRELOAD}" \
+      python3 -u tests/gemma4/test_step2_2_common_kernels.py \
+      > build/gemma4-step2.2/operators.log 2>&1
+  ```
+
+- **涉及文件与改动说明**：`csrc/models/gemma4/gemma4_common_kernels_bindings.cpp`（新建）通过Pybind11提供五个Python接口，其中Embedding通过索引类型参数选择两个C++重载。Pybind11是把C++函数导出给Python的绑定库；接口释放Python解释器锁并传入当前设备流。`csrc/pybind11/bindings.cc`（修改）在MetaX条件下注册新接口。`tests/gemma4/test_step2_2_common_kernels.py`（新建）直接读取原始权重和真值，并按原suite的eager注意力设置、真实token和mask重放官方模型；13项已有Norm输出及最终logits通过原始字节比较。另采集5项input_layernorm官方输出作为补充参考，明确这些输出不在旧真值包内。
+- **关键参数与决策依据**：固定种子20260404，关闭TF32，开启确定性计算，纯离线读取。权重路径为真实checkpoint，Embedding测试使用完整`[262144,1536]`表和原真值token。模型权重和输入采集发生在被测核函数拷贝监视窗口外；四类核函数发射和等待执行发生在窗口内。重放输入仅缓存于忽略目录`build/gemma4-step2.2/replayed_norm_inputs.pt`，不修改原真值包。
+
+### **3.4 执行统一定量验收和回归**
+
+- **目的**：验证精度、舍入、错误处理、设备端执行与进程退出后的显存。
+- **执行命令**：
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  bash scripts/gemma4/validate_step2_2.sh > build/gemma4-step2.2/validation.log 2>&1
+  cat build/gemma4-step2.2/acceptance.json
+  ```
+
+- **涉及文件与改动说明**：`scripts/gemma4/validate_step2_2.sh`（新建）依次构建安装InfiniLM、构建已有拷贝监视库、执行本步测试、执行Step 1.1和Step 2.1验收，然后检查递归子模块及显存。沿用`build_infinilm.sh`中的`pip install -e . --no-build-isolation --no-deps`，未解析或安装新PyTorch。测试静态检查每个发射包装函数的宏位置，并在运行时统计每类调用和拷贝次数。
+- **关键参数与决策依据**：抽取3个真实视觉/音频模块的input/output上下界，18组双边/单边测试，每组1,100,003元素；Embedding测试INT32/INT64；Norm测试真实13+5项和隐藏维256、512、1536、2560、2816、5376、257、769的有参/无参路径；Soft-Cap使用原真值`[1,16,262144]` logits，cap30对比原输出，cap50对原输入重算官方公式，同时测试原地/异地和音频宽度65537。测试比例使用相等元素整数计数除以元素总数，避免浮点均值把100%输出显示为略小于1。
+
+### **3.5 单文件日志追加与GitHub备份**
+
+- **目的**：保存可复现源码、测试和真实验收数值。
+- **执行命令**：
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  git diff --check
+  git status --short
+  git add xmake.lua csrc/pybind11/bindings.cc csrc/models/gemma4/gemma4_common_kernels_bindings.cpp csrc/models/gemma4/kernels/gemma4_common_kernels.h csrc/models/gemma4/kernels/gemma4_common_kernels.maca tests/gemma4/test_step2_2_common_kernels.py scripts/gemma4/validate_step2_2.sh worklogs/WORKLOG.md
+  git diff --cached --check
+  git diff --cached --name-only
+  git commit -m "feat(gemma4): add MACA common kernels and golden tests"
+  git push origin feat/gemma4-metax
+  git rev-parse HEAD
+  git ls-remote origin refs/heads/feat/gemma4-metax
+  ```
+
+- **涉及文件与改动说明**：只追加`worklogs/WORKLOG.md`并更新顶部目录表，未创建独立Step日志；既有`AGENTS.md`规范和`.gitignore`脚本/日志放行规则继续生效，无需修改。
+- **关键参数与决策依据**：只暂存明确列出的8个文件；不提交`build/`、`.so`、权重或`artifacts/`。源码提交后另用文档提交回填真实提交号；交付时核对最终本地和远程HEAD一致。
+
+## **4. 文件变更清单**
+
+| 文件路径 | 操作类型（新建/修改/删除） | 作用说明 |
+| ----- | -------------- | ---- |
+| `csrc/models/gemma4/kernels/gemma4_common_kernels.h` | 新建 | 公共C++接口和缓冲区契约 |
+| `csrc/models/gemma4/kernels/gemma4_common_kernels.maca` | 新建 | 四组设备核函数及六个受检发射入口 |
+| `csrc/models/gemma4/gemma4_common_kernels_bindings.cpp` | 新建 | Python原始设备指针测试接口 |
+| `csrc/pybind11/bindings.cc` | 修改 | 注册新绑定 |
+| `xmake.lua` | 修改 | 头文件依赖和显式浮点编译参数 |
+| `tests/gemma4/test_step2_2_common_kernels.py` | 新建 | 官方重放、真实权重/真值对账及边界测试 |
+| `scripts/gemma4/validate_step2_2.sh` | 新建 | 五项统一验收和历史回归 |
+| `worklogs/WORKLOG.md` | 修改 | 单文件追加日志、目录表回填 |
+
+## **5. 验收测试与定量门禁核对**
+
+- **验证命令**：
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  bash scripts/gemma4/validate_step2_2.sh > build/gemma4-step2.2/validation.log 2>&1
+  cat build/gemma4-step2.2/acceptance.json
+  ```
+
+- **门禁核对表**：
+
+| 序号 | 验收项 | 目标标准 | 实测结果（附关键原始输出） | 结论 |
+| -- | --- | ---- | ------------- | ----------- |
+| 1 | 设备0-D Clamp | 真实视觉/音频阈值，双边/单边，大张量逐比特相等 | 18组，每组1,100,003元素，max_abs=0、ULP=0、bitwise=100% | PASS |
+| 2 | Scaled Embedding | INT32/INT64均与原主词嵌入逐比特相等 | 两组均max_abs=0、ULP=0、bitwise=100%、cos=1；sqrt(H)先舍入为39.25 | PASS |
+| 3 | RMSNorm与Soft-Cap | cos>0.999999、bitwise≥99.9%、ULP≤1、无NaN/Inf | 34组Norm及8组Soft-Cap通过；全部有限；最小bitwise=99.995930989583%，最大ULP=1 | PASS |
+| 4 | 受检发射和无CPU回退 | 全部发射受检，设备回主机0次，非法元数据报错 | launch_sites=6、check_sites=6；共62次成功调用；D2H=0、H2D=0；6项非法参数均抛异常 | PASS |
+| 5 | 历史回归与显存 | Step 1.1/2.1全部通过，显存860±2 MiB | STEP_1_1_ALL_GATES_PASS、STEP_2_1_ALL_5_GATES_PASS；baseline=860、after_exit=860、delta=0 MiB；子模块干净 | PASS |
+
+以下逐项保留真实比对结果。`bitwise_equal_ratio`按原dtype的每元素原始字节比较；`max_bf16_ulp`是BF16有序编码距离，正负零按同一数值处理；`cos_sim`以FP64计算，可能存在约1e-15的舍入偏差。`official_replay.*input_layernorm`是补充采集的官方参考，其余`text_s16.*`对应原真值包。cap50参考由原真实logits输入执行官方公式得到，并非声称旧真值包含有cap50输出。
+
+| 比对项 | max_abs | max_bf16_ulp | bitwise_equal_ratio | cos_sim | 结论 |
+| --- | --- | --- | --- | --- | --- |
+| `model.vision_tower.encoder.layers.0.self_attn.q_proj.input_both` | 0 | 0 | 1 | 0.99999999999999978 | PASS |
+| `model.vision_tower.encoder.layers.0.self_attn.q_proj.input_lower` | 0 | 0 | 1 | 1 | PASS |
+| `model.vision_tower.encoder.layers.0.self_attn.q_proj.input_upper` | 0 | 0 | 1 | 1.0000000000000004 | PASS |
+| `model.vision_tower.encoder.layers.0.self_attn.q_proj.output_both` | 0 | 0 | 1 | 1.0000000000000002 | PASS |
+| `model.vision_tower.encoder.layers.0.self_attn.q_proj.output_lower` | 0 | 0 | 1 | 1.0000000000000002 | PASS |
+| `model.vision_tower.encoder.layers.0.self_attn.q_proj.output_upper` | 0 | 0 | 1 | 0.99999999999999978 | PASS |
+| `model.audio_tower.layers.0.feed_forward1.ffw_layer_1.input_both` | 0 | 0 | 1 | 1 | PASS |
+| `model.audio_tower.layers.0.feed_forward1.ffw_layer_1.input_lower` | 0 | 0 | 1 | 1 | PASS |
+| `model.audio_tower.layers.0.feed_forward1.ffw_layer_1.input_upper` | 0 | 0 | 1 | 0.99999999999999967 | PASS |
+| `model.audio_tower.layers.0.feed_forward1.ffw_layer_1.output_both` | 0 | 0 | 1 | 1.0000000000000004 | PASS |
+| `model.audio_tower.layers.0.feed_forward1.ffw_layer_1.output_lower` | 0 | 0 | 1 | 1 | PASS |
+| `model.audio_tower.layers.0.feed_forward1.ffw_layer_1.output_upper` | 0 | 0 | 1 | 0.99999999999999967 | PASS |
+| `model.audio_tower.layers.1.feed_forward1.ffw_layer_1.input_both` | 0 | 0 | 1 | 1 | PASS |
+| `model.audio_tower.layers.1.feed_forward1.ffw_layer_1.input_lower` | 0 | 0 | 1 | 0.99999999999999989 | PASS |
+| `model.audio_tower.layers.1.feed_forward1.ffw_layer_1.input_upper` | 0 | 0 | 1 | 1.0000000000000002 | PASS |
+| `model.audio_tower.layers.1.feed_forward1.ffw_layer_1.output_both` | 0 | 0 | 1 | 1 | PASS |
+| `model.audio_tower.layers.1.feed_forward1.ffw_layer_1.output_lower` | 0 | 0 | 1 | 1 | PASS |
+| `model.audio_tower.layers.1.feed_forward1.ffw_layer_1.output_upper` | 0 | 0 | 1 | 1.0000000000000002 | PASS |
+| `golden_embedding_torch.int32` | 0 | 0 | 1 | 1 | PASS |
+| `golden_embedding_torch.int64` | 0 | 0 | 1 | 1 | PASS |
+| `official_replay.text_s16.layer_0.input_layernorm` | 0 | 0 | 1 | 1 | PASS |
+| `text_s16.layer_0.q_norm` | 0 | 0 | 1 | 1 | PASS |
+| `text_s16.layer_0.k_norm` | 0 | 0 | 1 | 0.99999999999999989 | PASS |
+| `text_s16.layer_0.v_norm` | 0 | 0 | 1 | 1 | PASS |
+| `official_replay.text_s16.layer_4.input_layernorm` | 0 | 0 | 1 | 1.0000000000000002 | PASS |
+| `text_s16.layer_4.q_norm` | 0 | 0 | 1 | 1 | PASS |
+| `text_s16.layer_4.k_norm` | 0 | 0 | 1 | 1 | PASS |
+| `text_s16.layer_4.v_norm` | 0 | 0 | 1 | 1 | PASS |
+| `official_replay.text_s16.layer_13.input_layernorm` | 0 | 0 | 1 | 1.0000000000000004 | PASS |
+| `text_s16.layer_13.q_norm` | 0 | 0 | 1 | 1 | PASS |
+| `text_s16.layer_13.k_norm` | 0 | 0 | 1 | 1 | PASS |
+| `text_s16.layer_13.v_norm` | 0 | 0 | 1 | 1 | PASS |
+| `official_replay.text_s16.layer_14.input_layernorm` | 0 | 0 | 1 | 1 | PASS |
+| `text_s16.layer_14.q_norm` | 0 | 0 | 1 | 0.99999999999999978 | PASS |
+| `text_s16.layer_14.k_norm` | 0 | 0 | 1 | 1 | PASS |
+| `text_s16.layer_14.v_norm` | 0 | 0 | 1 | 0.99999999999999989 | PASS |
+| `official_replay.text_s16.layer_15.input_layernorm` | 0 | 0 | 0.99995930989583337 | 1.0000000000000002 | PASS |
+| `text_s16.layer_15.q_norm` | 0 | 0 | 1 | 1.0000000000000002 | PASS |
+| `rmsnorm_hidden_256_scale_True` | 0 | 0 | 1 | 1 | PASS |
+| `rmsnorm_hidden_256_scale_False` | 0 | 0 | 1 | 1.0000000000000002 | PASS |
+| `rmsnorm_hidden_512_scale_True` | 0 | 0 | 1 | 1 | PASS |
+| `rmsnorm_hidden_512_scale_False` | 0 | 0 | 1 | 1 | PASS |
+| `rmsnorm_hidden_1536_scale_True` | 0 | 0 | 1 | 0.99999999999999989 | PASS |
+| `rmsnorm_hidden_1536_scale_False` | 0 | 0 | 1 | 0.99999999999999978 | PASS |
+| `rmsnorm_hidden_2560_scale_True` | 0 | 0 | 1 | 0.99999999999999989 | PASS |
+| `rmsnorm_hidden_2560_scale_False` | 0 | 0 | 1 | 1 | PASS |
+| `rmsnorm_hidden_2816_scale_True` | 0 | 0 | 1 | 1 | PASS |
+| `rmsnorm_hidden_2816_scale_False` | 0 | 0 | 1 | 1 | PASS |
+| `rmsnorm_hidden_5376_scale_True` | 0.0078125 | 1 | 0.99996717436974791 | 0.99999999962403718 | PASS |
+| `rmsnorm_hidden_5376_scale_False` | 0 | 0 | 1 | 1 | PASS |
+| `rmsnorm_hidden_257_scale_True` | 0 | 0 | 1 | 0.99999999999999978 | PASS |
+| `rmsnorm_hidden_257_scale_False` | 0 | 0 | 1 | 1 | PASS |
+| `rmsnorm_hidden_769_scale_True` | 0 | 0 | 1 | 1 | PASS |
+| `rmsnorm_hidden_769_scale_False` | 0 | 0 | 1 | 1 | PASS |
+| `golden_logits_softcap_30.0` | 0 | 0 | 1 | 1 | PASS |
+| `golden_logits_softcap_30.0_inplace` | 0 | 0 | 1 | 1 | PASS |
+| `golden_logits_softcap_50.0` | 0 | 0 | 1 | 1 | PASS |
+| `golden_logits_softcap_50.0_inplace` | 0 | 0 | 1 | 1 | PASS |
+| `audio_softcap_bf16_30.0` | 0 | 0 | 1 | 0.99999999999999833 | PASS |
+| `audio_softcap_bf16_50.0` | 0 | 0 | 1 | 0.99999999999999978 | PASS |
+| `audio_softcap_f32_30.0` | 0 | 0 | 1 | 1.0000000000000013 | PASS |
+| `audio_softcap_f32_50.0` | 0 | 0 | 1 | 1.0000000000000013 | PASS |
+
+真实0-D裁剪阈值：
+
+| 真实权重前缀 | 阈值组 | BF16下界 | BF16上界 | 维度 |
+| --- | --- | --- | --- | --- |
+| `model.vision_tower.encoder.layers.0.self_attn.q_proj.` | input | -6.375 | 6.3125 | 0-D |
+| `model.vision_tower.encoder.layers.0.self_attn.q_proj.` | output | -11.3125 | 11.1875 | 0-D |
+| `model.audio_tower.layers.0.feed_forward1.ffw_layer_1.` | input | -12.875 | 12.8125 | 0-D |
+| `model.audio_tower.layers.0.feed_forward1.ffw_layer_1.` | output | -40.0 | 39.75 | 0-D |
+| `model.audio_tower.layers.1.feed_forward1.ffw_layer_1.` | input | -12.1875 | 12.125 | 0-D |
+| `model.audio_tower.layers.1.feed_forward1.ffw_layer_1.` | output | -27.625 | 27.375 | 0-D |
+
+原始结果保留在`build/gemma4-step2.2/{operators.json,acceptance.json,operators.log,validation.log,validation-build.log,step1_1-regression.log,step2_1-regression.log,after-smi.log}`，不纳入Git。最终标记：`STEP_2_2_ALL_5_GATES_PASS`。
+
+## **6. 遇到的问题与解决记录**
+
+- **报错现象**：首次挂钩第15层k_norm时报`AttributeError: 'Gemma4TextAttention' object has no attribute 'k_norm'`。
+- **直接原因**：该层复用已有KV，官方实现不创建k_norm/v_norm。
+- **处理方法**：按真实模块存在性注册挂钩；采集13项已有Norm输出和5项层输入Norm，不伪造缺失模块。
+
+- **报错现象**：首次真实q/k/v Norm对账失败，例如第0层q_norm的cos=0.840562324900809；随机连续矩阵测试通过。
+- **直接原因**：本机PyTorch将CPU连续四维张量移到MetaX后改成channels-last布局。例如`[1,16,8,256]`设备步长变为`[32768,1,4096,16]`，而公共核函数接受连续缓冲。
+- **处理方法**：调用方在传指针前执行`.contiguous()`并断言布局；保留传输后的真实步长记录。重跑后13项原真值Norm数值误差均为0，原真值和门禁均未修改。
+
+- **报错现象**：初版FP32 Soft-Cap在cap30出现`max_abs=3.814697265625e-06`。
+- **直接原因**：直接FP32除法和本机PyTorch标量除法的舍入顺序不同。
+- **处理方法**：FP32分支使用float倒数后相乘；cap30/50最终均逐比特匹配。BF16分支始终保留每步BF16舍入。
+
+- **报错现象**：部分RMSNorm并非100%原始字节相同。
+- **直接原因**：显式FP32规约及rsqrt与官方pow/规约顺序存在有限舍入差异；第15层input_layernorm有1个正负零差异，数值误差0；5376维有参随机样例有3个元素相差1 BF16 ULP。
+- **处理方法**：如实记录误差；这些样例仍满足用户规定的cos>0.999999、逐比特相等比例≥99.9%、至多1 BF16 ULP及零NaN/Inf，不降低阈值。
+
+- **报错现象**：读取长时间无标准输出的SSH命令时，本地连接读取报`TimeoutError`。
+- **直接原因**：本地SSH读取超时，远程重定向到文件的验收进程仍继续执行。
+- **处理方法**：重新连接检查远程进程、验收JSON和最终完成标记；以实际完成的断言与输出确认结果，未将连接超时当作算子失败或假定验收通过。
+
+
+- **直接原因**：当前环境没有对应SDK。
+- **处理方法**：本步结果只声明MACA/MetaX实机通过，保留现有兼容头及双栈编译选择。
+
+## **7. 下一步衔接**
+
+- **已就绪的输出物**：已安装InfiniLM中的四类设备核函数、公共C++声明、Python绑定、真实E2B对账测试和统一验收入口；原定制PyTorch与ABI保持不变。
+- **下一步计划**：`Step 2.3`的工程范围以用户后续要求为准。开始前加载恢复脚本，核对ABI=1、连续布局契约、模型路径和本步验收结果；本轮不执行未给定的下一步。

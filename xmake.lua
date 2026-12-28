@@ -103,7 +103,7 @@ rule("maca.kernel")
         local objectfile = target:objectfile(sourcefile)
         table.insert(target:objectfiles(), objectfile)
         local flags = {"-x", gemma4_hpcc and "hpcc" or "maca", "-O3", "-std=c++17", "-fPIC",
-                       "-D_GLIBCXX_USE_CXX11_ABI=" .. abi}
+                       "-D_GLIBCXX_USE_CXX11_ABI=" .. abi, "-ffp-contract=off"}
         if gemma4_hpcc then
             table.insert(flags, "-DUSE_HPCC_MARS")
         end
@@ -117,7 +117,8 @@ rule("maca.kernel")
             os.vrunv(gemma4_gpu_compiler, flags)
         end, {dependfile = target:dependfile(objectfile),
               files = {sourcefile, path.join(path.directory(sourcefile), "gemma4_maca_compat.h"),
-                       path.join(path.directory(sourcefile), "gemma4_probe.h")},
+                       path.join(path.directory(sourcefile), "gemma4_probe.h"),
+                       path.join(path.directory(sourcefile), "gemma4_common_kernels.h")},
               values = {gemma4_gpu_compiler, flags},
               changed = target:is_rebuilt()})
     end)

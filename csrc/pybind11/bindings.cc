@@ -13,11 +13,13 @@ void bind_runtime(py::module_ &m);
 
 #ifdef GEMMA4_WITH_METAX
 void bind_gemma4_probe(py::module_ &m);
+void bind_gemma4_common_kernels(py::module_ &m);
 #endif
 
 PYBIND11_MODULE(_infinilm, m) {
 #ifdef GEMMA4_WITH_METAX
     bind_gemma4_probe(m);
+    bind_gemma4_common_kernels(m);
 #endif
     m.doc() = "InfiniLM Python bindings";
 
