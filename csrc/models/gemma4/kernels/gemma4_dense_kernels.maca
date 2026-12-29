@@ -1,0 +1,171 @@
+#include "gemma4_dense_kernels.h"
+#include <algorithm>
+#include <cmath>
+namespace gemma4 {
+namespace {
+constexpr int B = 256;
+unsigned grid(size_t n) { return std::min<size_t>((n + B - 1) / B, 4096); }
+__global__ void rope_k(const gemma4_bf16 *x, gemma4_bf16 *y, const gemma4_bf16 *c, const gemma4_bf16 *s, int T, int H, int D, int pos) {
+    for (size_t i = size_t(blockIdx.x) * B + threadIdx.x; i < size_t(T) * H * D; i += size_t(B) * gridDim.x) {
+        int d = i % D, t = i / (H * D);
+        float u = bf16_to_f32(x[i]);
+        float v = bf16_to_f32(x[i - d + (d + D / 2) % D]);
+        if (d < D / 2) {
+            v = -v;
+        }
+        // HF multiplies in BF16 twice before the BF16 add, including nonrotary dims.
+        float a = bf16_to_f32(f32_to_bf16(u * bf16_to_f32(c[(pos + t) * D + d])));
+        float b = bf16_to_f32(f32_to_bf16(v * bf16_to_f32(s[(pos + t) * D + d])));
+        y[i] = f32_to_bf16(a + b);
+    }
+}
+__global__ void geglu_k(const gemma4_bf16 *g, const gemma4_bf16 *u, gemma4_bf16 *y, size_t n) {
+    for (size_t i = size_t(blockIdx.x) * B + threadIdx.x; i < n; i += size_t(B) * gridDim.x) {
+        float a = bf16_to_f32(g[i]);
+        float z = 0.7978845608028654F * (a + 0.044715F * a * a * a);
+        float gel = 0.5F * a * (1 + tanhf(z));
+        y[i] = f32_to_bf16(bf16_to_f32(f32_to_bf16(gel)) * bf16_to_f32(u[i]));
+    }
+}
+__global__ void binary_k(const gemma4_bf16 *a, const gemma4_bf16 *b, gemma4_bf16 *y, size_t n, int op, float scale) {
+    for (size_t i = size_t(blockIdx.x) * B + threadIdx.x; i < n; i += size_t(B) * gridDim.x) {
+        float x = bf16_to_f32(a[i]);
+        if (op == 0) {
+            x += bf16_to_f32(b[i]);
+        } else if (op == 1) {
+            x *= bf16_to_f32(b[i]);
+        } else if (op == 3) {
+            x = bf16_to_f32(f32_to_bf16(x + bf16_to_f32(b[i]))) * scale;
+        } else {
+            x *= scale;
+        }
+        y[i] = f32_to_bf16(x);
+    }
+}
+__global__ void scalar_k(const gemma4_bf16 *x, const gemma4_bf16 *s, gemma4_bf16 *y, size_t n) {
+    for (size_t i = size_t(blockIdx.x) * B + threadIdx.x; i < n; i += size_t(B) * gridDim.x) {
+        y[i] = f32_to_bf16(bf16_to_f32(x[i]) * bf16_to_f32(s[0]));
+    }
+}
+__global__ void slice_k(const gemma4_bf16 *x, gemma4_bf16 *y, int T, int L, int P, int layer) {
+    for (size_t i = size_t(blockIdx.x) * B + threadIdx.x; i < size_t(T) * P; i += size_t(B) * gridDim.x) {
+        y[i] = x[(i / P * L + layer) * P + i % P];
+    }
+}
+__global__ void emb_k(const gemma4_bf16 *w, const int64_t *ids, gemma4_bf16 *y, int T, int V, int D, float scale) {
+    for (size_t i = size_t(blockIdx.x) * B + threadIdx.x; i < size_t(T) * D; i += size_t(B) * gridDim.x) {
+        auto id = ids[i / D];
+        y[i] = f32_to_bf16(bf16_to_f32(w[size_t(id) * D + i % D]) * scale);
+    }
+}
+__global__ void pack_k(const gemma4_bf16 *x, gemma4_bf16 *y, int T, int H, int D) {
+    for (size_t i = size_t(blockIdx.x) * B + threadIdx.x; i < size_t(T) * H * D; i += size_t(B) * gridDim.x) {
+        int d = i % D, h = i / D % H, t = i / (D * H);
+        y[(h * T + t) * D + d] = x[i];
+    }
+}
+__global__ void cache_k(const gemma4_bf16 *x, gemma4_bf16 *y, int T, int H, int D, int C, int pos) {
+    for (size_t i = size_t(blockIdx.x) * B + threadIdx.x; i < size_t(T) * H * D; i += size_t(B) * gridDim.x) {
+        int d = i % D, h = i / D % H, t = i / (D * H);
+        y[(h * C + pos + t) * D + d] = x[i];
+    }
+}
+__global__ void repeat_k(const gemma4_bf16 *x, gemma4_bf16 *y, int T, int H, int K, int D, int C) {
+    for (size_t i = size_t(blockIdx.x) * B + threadIdx.x; i < size_t(T) * H * D; i += size_t(B) * gridDim.x) {
+        int d = i % D, t = i / D % T, h = i / (D * T);
+        y[i] = x[((h / (H / K)) * C + t) * D + d];
+    }
+}
+__global__ void unpack_k(const gemma4_bf16 *x, gemma4_bf16 *y, int T, int H, int D) {
+    for (size_t i = size_t(blockIdx.x) * B + threadIdx.x; i < size_t(T) * H * D; i += size_t(B) * gridDim.x) {
+        int d = i % D, h = i / D % H, t = i / (D * H);
+        y[i] = x[(h * T + t) * D + d];
+    }
+}
+__global__ void mask_k(gemma4_bf16 *x, int H, int T, int N, int pos, int window) {
+    for (size_t i = size_t(blockIdx.x) * B + threadIdx.x; i < size_t(H) * T * N; i += size_t(B) * gridDim.x) {
+        int k = i % N, q = i / N % T;
+        if (k > pos + q || (window > 0 && k <= pos + q - window)) {
+            x[i] = f32_to_bf16(-INFINITY);
+        }
+    }
+}
+__global__ void argmax_k(const gemma4_bf16 *x, int64_t *out, int n) {
+    __shared__ float val[B];
+    __shared__ int idx[B];
+    float best = -INFINITY;
+    int at = 0;
+    for (int i = threadIdx.x; i < n; i += B) {
+        float v = bf16_to_f32(x[i]);
+        if (v > best) {
+            best = v;
+            at = i;
+        }
+    }
+    val[threadIdx.x] = best;
+    idx[threadIdx.x] = at;
+    __syncthreads();
+    for (int s = B / 2; s; s >>= 1) {
+        if (threadIdx.x < s) {
+            int j = threadIdx.x + s;
+            if (val[j] > val[threadIdx.x] || (val[j] == val[threadIdx.x] && idx[j] < idx[threadIdx.x])) {
+                val[threadIdx.x] = val[j];
+                idx[threadIdx.x] = idx[j];
+            }
+        }
+        __syncthreads();
+    }
+    if (!threadIdx.x) {
+        out[0] = idx[0];
+    }
+}
+} // namespace
+void dense_rope(const gemma4_bf16 *x, gemma4_bf16 *y, const gemma4_bf16 *c, const gemma4_bf16 *s, int T, int H, int D, int pos, gemma4Stream_t st) {
+    rope_k<<<grid(size_t(T) * H * D), B, 0, st>>>(x, y, c, s, T, H, D, pos);
+    GEMMA4_CHECK_KERNEL_LAUNCH(st, "dense_rope");
+}
+void dense_geglu(const gemma4_bf16 *g, const gemma4_bf16 *u, gemma4_bf16 *y, size_t n, gemma4Stream_t st) {
+    geglu_k<<<grid(n), B, 0, st>>>(g, u, y, n);
+    GEMMA4_CHECK_KERNEL_LAUNCH(st, "dense_geglu");
+}
+void dense_binary(const gemma4_bf16 *a, const gemma4_bf16 *b, gemma4_bf16 *y, size_t n, int op, float scale, gemma4Stream_t st) {
+    binary_k<<<grid(n), B, 0, st>>>(a, b, y, n, op, scale);
+    GEMMA4_CHECK_KERNEL_LAUNCH(st, "dense_binary");
+}
+void dense_scalar(const gemma4_bf16 *x, const gemma4_bf16 *s, gemma4_bf16 *y, size_t n, gemma4Stream_t st) {
+    scalar_k<<<grid(n), B, 0, st>>>(x, s, y, n);
+    GEMMA4_CHECK_KERNEL_LAUNCH(st, "dense_scalar");
+}
+void dense_ple_slice(const gemma4_bf16 *x, gemma4_bf16 *y, int T, int L, int P, int layer, gemma4Stream_t st) {
+    slice_k<<<grid(size_t(T) * P), B, 0, st>>>(x, y, T, L, P, layer);
+    GEMMA4_CHECK_KERNEL_LAUNCH(st, "dense_ple_slice");
+}
+void dense_embedding(const gemma4_bf16 *w, const int64_t *ids, gemma4_bf16 *y, int T, int V, int D, float scale, gemma4Stream_t st) {
+    emb_k<<<grid(size_t(T) * D), B, 0, st>>>(w, ids, y, T, V, D, scale);
+    GEMMA4_CHECK_KERNEL_LAUNCH(st, "dense_embedding");
+}
+void dense_pack_q(const gemma4_bf16 *x, gemma4_bf16 *y, int T, int H, int D, gemma4Stream_t st) {
+    pack_k<<<grid(size_t(T) * H * D), B, 0, st>>>(x, y, T, H, D);
+    GEMMA4_CHECK_KERNEL_LAUNCH(st, "dense_pack_q");
+}
+void dense_cache(const gemma4_bf16 *x, gemma4_bf16 *y, int T, int H, int D, int C, int pos, gemma4Stream_t st) {
+    cache_k<<<grid(size_t(T) * H * D), B, 0, st>>>(x, y, T, H, D, C, pos);
+    GEMMA4_CHECK_KERNEL_LAUNCH(st, "dense_cache");
+}
+void dense_repeat(const gemma4_bf16 *x, gemma4_bf16 *y, int T, int H, int K, int D, int C, gemma4Stream_t st) {
+    repeat_k<<<grid(size_t(T) * H * D), B, 0, st>>>(x, y, T, H, K, D, C);
+    GEMMA4_CHECK_KERNEL_LAUNCH(st, "dense_repeat");
+}
+void dense_unpack(const gemma4_bf16 *x, gemma4_bf16 *y, int T, int H, int D, gemma4Stream_t st) {
+    unpack_k<<<grid(size_t(T) * H * D), B, 0, st>>>(x, y, T, H, D);
+    GEMMA4_CHECK_KERNEL_LAUNCH(st, "dense_unpack");
+}
+void dense_mask(gemma4_bf16 *x, int H, int T, int N, int pos, int window, gemma4Stream_t st) {
+    mask_k<<<grid(size_t(H) * T * N), B, 0, st>>>(x, H, T, N, pos, window);
+    GEMMA4_CHECK_KERNEL_LAUNCH(st, "dense_mask");
+}
+void dense_argmax(const gemma4_bf16 *x, int64_t *y, int n, gemma4Stream_t st) {
+    argmax_k<<<1, B, 0, st>>>(x, y, n);
+    GEMMA4_CHECK_KERNEL_LAUNCH(st, "dense_argmax");
+}
+} // namespace gemma4

@@ -1,0 +1,37 @@
+#ifdef GEMMA4_WITH_METAX
+#include "gemma4_for_causal_lm.hpp"
+#include "runtime/runtime.hpp"
+#include <pybind11/pybind11.h>
+#include <pybind11/stl.h>
+namespace py = pybind11;
+void bind_gemma4_decoder(py::module_ &m) {
+    m.def("gemma4_factory_registered", [] { return infinilm::models::get_causal_lm_model_map().count("gemma4") == 1; });
+    m.def("gemma4_factory_smoke", [](const std::string &path) {
+        auto parsed = gemma4::Gemma4Config::from_json(path);
+        auto config = std::make_shared<infinilm::config::ModelConfig>(parsed.raw_config);
+        auto runtime = infinilm::runtime::Runtime::create({infinilm::runtime::Device::Type::kMetax, 0});
+        infinilm::engine::distributed::RankInfo rank(runtime->device());
+        auto model = infinilm::models::get_causal_lm_model_map().at("gemma4")(config, *runtime, rank, infinilm::backends::AttentionBackend::STATIC_ATTN, {}, false);
+        if (!std::dynamic_pointer_cast<gemma4::Gemma4ForCausalLM>(model)) {
+            throw std::runtime_error("wrong gemma4 factory type");
+        }
+        return model->state_dict_keys().size();
+    });
+    py::class_<gemma4::Gemma4ForCausalLM, std::shared_ptr<gemma4::Gemma4ForCausalLM>>(m, "Gemma4ForCausalLM")
+        .def(py::init<const std::string &, int>(), py::arg("config_path"), py::arg("max_seq_len") = 512)
+        .def("expected_weights", [](gemma4::Gemma4ForCausalLM &m) { return m.decoder->weights.expected; })
+        .def("allocate_weight_on_device", [](gemma4::Gemma4ForCausalLM &m, std::string n, std::vector<int64_t> s) { m.decoder->weights.allocate_weight_on_device(n, s); })
+        .def("copy_weight_slice_h2d", [](gemma4::Gemma4ForCausalLM &m, std::string n, uintptr_t ptr, size_t off, size_t bytes) { m.decoder->weights.copy_weight_slice_h2d(n, ptr, off, bytes); })
+        .def("assert_all_resident_on_metax0", [](gemma4::Gemma4ForCausalLM &m) { m.decoder->weights.assert_all_resident_on_metax0(); })
+        .def("audit", [](gemma4::Gemma4ForCausalLM &m) { return py::module_::import("json").attr("loads")(([&] {auto a=m.decoder->weights.audit();auto e=reinterpret_cast<uintptr_t>(m.decoder->weights.get("model.language_model.embed_tokens.weight"));a["embedding_ptr"]=e;a["lm_head_ptr"]=reinterpret_cast<uintptr_t>(m.decoder->weights.get(m.decoder->config.tie_word_embeddings?"model.language_model.embed_tokens.weight":"lm_head.weight"));return a.dump(); })()); })
+        .def("reset_cache", py::overload_cast<int>(&gemma4::Gemma4ForCausalLM::reset_cache))
+        .def("enable_probes", [](gemma4::Gemma4ForCausalLM &m, bool yes) {m.decoder->probes_enabled=yes;m.decoder->probes.clear();m.decoder->probe_owners.clear(); })
+        .def("forward_logits_at_last_token", &gemma4::Gemma4ForCausalLM::forward_logits_at_last_token, py::arg("ids"), py::arg("all_logits") = false, py::call_guard<py::gil_scoped_release>())
+        .def("generate", &gemma4::Gemma4ForCausalLM::generate, py::arg("ids"), py::arg("max_new_tokens") = 16, py::arg("eos_token_ids") = std::vector<int64_t>{}, py::call_guard<py::gil_scoped_release>())
+        .def("probe_views", [](gemma4::Gemma4ForCausalLM &m) {py::dict d;for(auto&[n,t]:m.decoder->probes){d[py::str(n)]=py::make_tuple(reinterpret_cast<uintptr_t>(t.data),t.shape);
+}return d; })
+        .def("cache_pointer_audit", [](gemma4::Gemma4ForCausalLM &m) {py::list rows;for(auto&s:m.decoder->config.layer_specs){auto key=std::to_string(s.kv_source_layer_idx);py::dict r;r["layer"]=s.layer_idx;r["source"]=s.kv_source_layer_idx;r["owns_kv"]=s.owns_kv;r["k_ptr"]=reinterpret_cast<uintptr_t>(m.decoder->cache_k.at(key)->data);r["v_ptr"]=reinterpret_cast<uintptr_t>(m.decoder->cache_v.at(key)->data);rows.append(r);}return rows; })
+        .def("decode_copy_audit", [](gemma4::Gemma4ForCausalLM &m) {py::dict d;d["d2h_bytes"]=m.hot_d2h_bytes;d["d2h_calls"]=m.hot_d2h_calls;return d; })
+        .def("attention_test", [](gemma4::Gemma4ForCausalLM &m, int layer, uintptr_t x, int T) {auto&s=m.decoder->config.layer_specs.at(layer);return reinterpret_cast<uintptr_t>(m.decoder->attention(s,reinterpret_cast<gemma4_bf16*>(x),T,0)); });
+}
+#endif

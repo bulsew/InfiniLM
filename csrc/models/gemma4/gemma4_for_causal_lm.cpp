@@ -1,0 +1,119 @@
+#ifdef GEMMA4_WITH_METAX
+#include "gemma4_for_causal_lm.hpp"
+#include "cache/base_cache.hpp"
+#include "global_state/forward_context.hpp"
+#include "kernels/gemma4_dense_kernels.h"
+#include "runtime/runtime.hpp"
+#include <algorithm>
+namespace gemma4 {
+namespace {
+class WeightNode : public infinilm::weights::ModelWeights {
+public:
+    void add(const std::string &key, const infinilm::runtime::Tensor &t) {
+        auto dot = key.find('.');
+        if (dot == std::string::npos) {
+            bind_weight(key, infinilm::weights::Weight(t));
+            return;
+        }
+        auto name = key.substr(0, dot);
+        auto node = std::dynamic_pointer_cast<WeightNode>(child_weights_[name]);
+        if (!node) {
+            node = bind_child(name, std::make_shared<WeightNode>());
+        }
+        node->add(key.substr(dot + 1), t);
+    }
+};
+} // namespace
+Gemma4ForCausalLM::Gemma4ForCausalLM(const std::string &path, int cap) : decoder(std::make_shared<StrictDecoder>(Gemma4Config::from_json(path), cap)) {}
+Gemma4ForCausalLM::Gemma4ForCausalLM(infinilm::runtime::Runtime &rt, std::shared_ptr<infinilm::config::ModelConfig> c, const infinilm::engine::distributed::RankInfo &rank, infinilm::backends::AttentionBackend, const infinilm::layers::moe::EPConfig &) {
+    if (rt.device().type() != infinilm::runtime::Device::Type::kMetax || rt.device().index() != 0 || rank.tp_size != 1 || rank.pp_size != 1) {
+        throw std::runtime_error("strict gemma4 requires single device rank on metax:0");
+    }
+    model_config_ = c;
+    decoder = std::make_shared<StrictDecoder>(Gemma4Config::from_json_string(c->get_config_json().dump()), 512);
+    auto root = bind_child("model", std::make_shared<WeightNode>());
+    for (auto &[name, shape] : decoder->weights.expected) {
+        decoder->weights.allocate_weight_on_device(name, shape);
+        auto &e = decoder->weights.entries.at(name);
+        infinilm::runtime::Shape dims(shape.begin(), shape.end());
+        auto tensor = infinilm::runtime::Tensor::from_blob(e.storage->data, dims, infinilm::runtime::DataType::kBFloat16, rt.device(), e.storage);
+        if (name.rfind("model.", 0) == 0) {
+            root->add(name.substr(6), tensor);
+        } else {
+            bind_weight(name, infinilm::weights::Weight(tensor));
+        }
+    }
+}
+void Gemma4ForCausalLM::reset_cache(int n) { decoder->reset_cache(n); }
+void Gemma4ForCausalLM::reset_cache(const infinilm::cache::CacheConfig *, infinilm::global_state::ForwardContext &, infinilm::backends::AttentionBackend, const infinilm::engine::distributed::RankInfo &) { reset_cache(512); }
+void Gemma4ForCausalLM::process_weights_after_loading(infinilm::runtime::Runtime &rt, bool) {
+    rt.syncStream();
+    for (auto &[n, e] : decoder->weights.entries) {
+        e.copied = e.storage->bytes;
+    }
+    decoder->weights.assert_all_resident_on_metax0();
+}
+infinilm::InfinilmModel::Output Gemma4ForCausalLM::forward(const Input &input, infinilm::global_state::ForwardContext &fc) const {
+    if (!input.input_ids || input.input_ids->empty() || input.pixel_values || input.gemma4_multimodal_payload) {
+        throw std::runtime_error("strict gemma4 expects a text input_ids request");
+    }
+    auto &rt = fc.require_runtime();
+    rt.syncStream();
+    auto ids = *input.input_ids;
+    if (ids->dtype() != infinilm::runtime::DataType::kInt64 || ids->device().type() != infinilm::runtime::Device::Type::kMetax || !ids->is_contiguous() || ids->ndim() != 2 || ids->size(0) != 1) {
+        throw std::runtime_error("strict gemma4 input must be contiguous metax INT64 [1,T]");
+    }
+    auto out = decoder->forward(reinterpret_cast<const int64_t *>(ids->data()), ids->size(1), decoder->position, input.sample_all_positions);
+    runtime_check(gemma4StreamSynchronize(decoder->stream), "engine forward");
+    size_t rows = input.sample_all_positions ? ids->size(1) : 1;
+    return {infinilm::runtime::Tensor::from_blob(out, {rows, size_t(decoder->config.vocab_size)}, infinilm::runtime::DataType::kBFloat16, rt.device(), decoder), {}};
+}
+uintptr_t Gemma4ForCausalLM::forward_logits_at_last_token(const std::vector<int64_t> &ids, bool all) {
+    if (ids.empty() || std::any_of(ids.begin(), ids.end(), [&](auto id) { return id < 0 || id >= decoder->config.vocab_size || (decoder->config.hidden_size_per_layer_input && id >= decoder->config.vocab_size_per_layer_input); })) {
+        throw std::runtime_error("token index out of embedding range");
+    }
+    auto buf = decoder->buffer("input_ids", ids.size() * 4);
+    runtime_check(gemma4MemcpyAsync(buf, ids.data(), ids.size() * 8, gemma4MemcpyHostToDevice, decoder->stream), "upload token IDs");
+    auto logits = decoder->forward(reinterpret_cast<int64_t *>(buf), ids.size(), decoder->position, all);
+    runtime_check(gemma4StreamSynchronize(decoder->stream), "complete forward");
+    return reinterpret_cast<uintptr_t>(logits);
+}
+std::vector<int64_t> Gemma4ForCausalLM::generate(const std::vector<int64_t> &ids, int max_new, const std::vector<int64_t> &eos) {
+    if (max_new < 0 || ids.size() + max_new > size_t(decoder->capacity)) {
+        throw std::runtime_error("generation exceeds linear cache capacity");
+    }
+    decoder->position = 0;
+    decoder->probes_enabled = false;
+    hot_d2h_bytes = hot_d2h_calls = 0;
+    std::vector<int64_t> result;
+    if (!max_new) {
+        return result;
+    }
+    auto log = reinterpret_cast<gemma4_bf16 *>(forward_logits_at_last_token(ids));
+    auto token = decoder->buffer("next_token", 4);
+    for (int step = 0; step < max_new; ++step) {
+        dense_argmax(log, reinterpret_cast<int64_t *>(token), decoder->config.vocab_size, decoder->stream);
+        int64_t next;
+        runtime_check(gemma4MemcpyAsync(&next, token, 8, gemma4MemcpyDeviceToHost, decoder->stream), "decode control token");
+        runtime_check(gemma4StreamSynchronize(decoder->stream), "decode token complete");
+        hot_d2h_bytes += 8;
+        ++hot_d2h_calls;
+        result.push_back(next);
+        if (std::find(eos.begin(), eos.end(), next) != eos.end() || step + 1 == max_new) {
+            break;
+        }
+        // Feed the selected token directly on device, without a Python round trip.
+        log = decoder->forward(reinterpret_cast<int64_t *>(token), 1, decoder->position, false);
+    }
+    return result;
+}
+} // namespace gemma4
+namespace {
+std::shared_ptr<infinilm::config::ModelConfig> validate_gemma4(std::shared_ptr<infinilm::config::ModelConfig> c) {
+    (void)gemma4::Gemma4Config::from_json_string(c->get_config_json().dump());
+    return c;
+}
+INFINILM_REGISTER_EXPLICIT_CAUSAL_LM_MODEL(gemma4, gemma4::Gemma4ForCausalLM, validate_gemma4);
+} // namespace
+
+#endif

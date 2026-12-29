@@ -75,6 +75,8 @@ using gemma4DeviceProp_t = mcDeviceProp_t;
 
 constexpr int kMetaXWavefrontSize = 64;
 
+namespace gemma4 {
+
 __host__ __device__ inline float bf16_to_f32(gemma4_bf16 value) {
     return __bfloat162float(value);
 }
@@ -83,7 +85,6 @@ __host__ __device__ inline gemma4_bf16 f32_to_bf16(float value) {
     return __float2bfloat16_rn(value);
 }
 
-namespace gemma4 {
 inline bool is_sync_debug_enabled() {
     static const bool enabled = [] {
         const char *value = std::getenv("GEMMA4_SYNC_DEBUG");

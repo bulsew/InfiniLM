@@ -66,6 +66,8 @@ public:
         std::optional<infinilm::runtime::Tensor> target_hidden_states;
         /// Preserve logits for every packed position for speculative/MTP callers.
         bool sample_all_positions{false};
+        /// Reserved Gemma4 multimodal embeddings; empty for text requests.
+        std::optional<std::vector<infinilm::runtime::Tensor>> gemma4_multimodal_payload;
         size_t logical_kv_upper_bound{0};
         bool diffusion_preview{false};
         bool diffusion_expert_budget{false};

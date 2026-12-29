@@ -11,6 +11,7 @@
 | Step 2.1 | 已完成 | 5759b64 |
 | Step 2.2 | 已完成 | 7e36b60 |
 | Step 3.1 | 已完成 | 5f3b9ef |
+| Step 3.2 | 已完成 | 待回填源码提交 |
 
 ---
 
@@ -1817,3 +1818,299 @@ Shared-KV来源：E2B第15–34层的滑窗/全局消费者分别引用13/14；E
 
 - **已就绪的输出物**：配置解析和逐层结构接口、只读检查绑定、四份真实配置、完整167层对账结果、35层物理权重检查及统一验收脚本。后续加载器可依据owns_kv、has_k_proj、has_v_proj跳过共享层冗余权重，按kv_source_layer_idx引用缓存。
 - **下一步计划**：`Step 3.2`的具体工程范围以用户后续要求为准；开始前加载恢复脚本并检查ABI=1、配置路径、源提交及本步门禁，不提前实施未给定的运行时接入。
+
+---
+
+# **工作日志：Step 3.2 — 严格单层 Decoder、设备权重装载与 C++ 自回归文本主干**
+
+## **1. 基本信息**
+
+| 字段 | 内容 |
+| ---- | -------------------------------------- |
+| 所属阶段 | Phase 3（对应里程碑 M9–M10） |
+| 执行状态 | 已完成 |
+| 运行环境 | x86_64 / MetaX C550，Wavefront=64 / MACA 3.10.2.6 / mxcc 1.0.0，-x maca / Python 3.12.11 / PyTorch 2.10.0+metax3.10.2.6 / Transformers 5.24.1 / ABI=1 |
+| 前置依赖 | Step 3.1（确认已满足），源码5f3b9ef、目录表6f015cd；Step 2.1修复库、Step 2.2公共核函数与Step 1.2真值均可用 |
+
+## **2. 这一步干了什么（目标与结果摘要）**
+
+- 实现Gemma4ForCausalLM文本模型、逐层严格解码器、设备权重管理和Python配置路由。Decoder是依次执行注意力、残差和前馈计算的模型层；本步保留四个主RMSNorm的官方顺序，不套用其他模型层公式。
+- 实现RoPE、GeGLU、残差、设备标量、PLE切片与合并、GQA重排、线性缓存写入、因果滑窗掩码和设备ArgMax核函数。GQA表示多个查询头共享一组键值头；ArgMax是在设备端选择最大logit对应的Token编号。
+- 使用CPU Safetensors张量的data_ptr跨语言传递地址，直接H2D复制到MetaX内存，没有BF16转NumPy。H2D表示主机到设备复制；模型运行权重全部常驻metax:0，绑定词嵌入不重复分配lm_head。
+- S=16原真值40项字段全部对账，首层输出误差0，最终Soft-Cap后logits余弦相似度0.999918973489433，首预测Token为19697，与HF相同；20条文本全部逐Token一致，外部拷贝监视确认Decode仅回传每步8字节控制Token。
+- 如果不实现这些步骤，后续无法由InfiniLM独立执行该模型；将全局RoPE误配为相邻64维、重复创建共享投影、漏掉PLE或层尾标量都会产生具体数值偏差或权重形状错误。本步完成单设备、单请求、短窗线性缓存文本路径，不宣称尚未接入的多模态、MoE运行时、分页缓存或多卡执行已可用。
+
+## **3. 具体怎么干的（按执行顺序逐项记录）**
+
+### **3.1 实查宿主接口与官方算术顺序**
+
+- **目的**：确定模型注册、请求结构、权重树与官方层计算顺序，保持其他模型原有入口。
+- **执行命令**：所有远程命令组均先加载恢复脚本。
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  git status --short
+  cat csrc/models/infinilm_model.hpp
+  cat csrc/models/model_factory.cpp
+  cat csrc/models/models_registry.hpp
+  cat csrc/weights/weights.hpp
+  cat csrc/runtime/tensor.hpp
+  cat csrc/runtime/runtime.hpp
+  cat csrc/cache/base_cache.hpp
+  sed -n '1330,1421p' /opt/conda/lib/python3.12/site-packages/transformers/models/gemma4/modeling_gemma4.py
+  sed -n '1600,1788p' /opt/conda/lib/python3.12/site-packages/transformers/models/gemma4/modeling_gemma4.py
+  ```
+
+- **涉及文件与改动说明**：读取现有模型工厂、显式Runtime接口、命名权重树、缓存与Python入口。官方源码未修改。旧Llama/Qwen等模型注册与路由未替换；新增`infinilm.load_model`/`infinilm.models.load_model`专用配置路由，根据model_type进入新模型目录。
+- **关键参数与决策依据**：
+  - 四Norm残差：input_layernorm→attention→post_attention_layernorm→加原残差→pre_feedforward_layernorm→MLP→post_feedforward_layernorm→再加残差。
+  - PLE是逐层附加输入嵌入。进入层前分别计算真实索引查表乘BF16 sqrt(P)、主嵌入线性投影乘1/sqrt(H)后按P维RMSNorm，BF16相加再乘1/sqrt(2)；每次Prefill及Decode都执行。层内为GELU(per_layer_input_gate(x))乘当前层PLE→投影→post_per_layer_input_norm→残差相加。
+  - 官方get_per_layer_inputs直接使用token_ids查表，并不做模截断。本实现入口明确检查ID同时处于主词表和PLE词表范围，越界报错。
+  - 主MLP为tanh近似GELU的GeGLU，即GELU(gate)乘up，再down投影。按HF BF16张量运算保留激活输出舍入后再乘up。Double-Wide宽度完全来自LayerSpec。
+  - layer_scalar为每层设备端[1]标量，在所有残差及PLE注入完成后乘法缩放。最终RMSNorm→绑定词嵌入转置作为lm_head→cap30 Soft-Cap。
+
+### **3.2 设备核函数、严格层与Shared-KV缓存**
+
+- **目的**：使所有张量算术及缓存操作留在设备，提供后续复用接口。
+- **执行命令**：源码写入后实际编译安装并核查发射契约。
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  python3 -m pip install --no-deps clang-format > build/gemma4-step3.2/format-tool.log 2>&1
+  clang-format -i csrc/models/gemma4/gemma4_weights.hpp csrc/models/gemma4/gemma4_weights.cpp csrc/models/gemma4/gemma4_strict_decoder.hpp csrc/models/gemma4/gemma4_strict_decoder.cpp csrc/models/gemma4/gemma4_for_causal_lm.hpp csrc/models/gemma4/gemma4_for_causal_lm.cpp csrc/models/gemma4/gemma4_decoder_bindings.cpp csrc/models/gemma4/kernels/gemma4_dense_kernels.h csrc/models/gemma4/kernels/gemma4_dense_kernels.maca
+  bash scripts/gemma4/build_infinilm.sh > build/gemma4-step3.2/build.log 2>&1
+  git diff --check
+  bash -n scripts/gemma4/validate_step3_2.sh
+  sha256sum python/_infinilm*.so > build/gemma4-step3.2/binary-before-incremental.sha256
+  touch csrc/models/gemma4/kernels/gemma4_dense_kernels.h
+  bash scripts/gemma4/build_infinilm.sh > build/gemma4-step3.2/incremental-build.log 2>&1
+  sha256sum python/_infinilm*.so > build/gemma4-step3.2/binary-after-incremental.sha256
+  grep 'compiling.maca' build/gemma4-step3.2/incremental-build.log
+  ```
+
+- **涉及文件与改动说明**：
+  - `csrc/models/gemma4/kernels/gemma4_dense_kernels.{h,maca}`（新建）：新增12个受检发射入口，包含RoPE、GeGLU、元素加/乘/缩放、设备标量、PLE切片、指定缩放Embedding、Q重排、缓存写入、GQA重复、注意力输出重排、因果滑窗掩码及ArgMax。
+  - `csrc/models/gemma4/gemma4_strict_decoder.{hpp,cpp}`（新建）：使用已安装InfiniOps MetaX GEMM和修复后的Softmax，以及Step 2.2公共RMSNorm/Embedding/Soft-Cap，实现完整层及Prefill/Decode前向。所有矩阵为BF16输入输出，由已验收MCBLAS_COMPUTE_32F路径累加，alpha/beta为float。Prefill表示一次处理输入序列，Decode表示逐步处理新生成Token。
+  - `csrc/models/gemma4/kernels/gemma4_maca_compat.h`（修改）：BF16转换函数移入gemma4命名空间，消除与宿主工具函数的返回类型冲突；错误宏和调试开关语义不变。
+- **关键参数与决策依据**：256线程块，满足Wavefront-64。滑窗层配对j与j+128，全局层配对j与j+256；cos/sin为初始化阶段预计算并上传的BF16常量表，频率分母使用完整head_dim。RoPE依次保留两个BF16乘法及BF16相加的舍入。注意力缩放固定1.0。全局K=V分支在原始k_proj输出上先计算无参v_norm，再进行有参k_norm和RoPE。只为owns_kv层分配[KV头,cap,head_dim]线性缓存，共享层直接引用source缓存；探针模式另做设备快照，正式Decode不开启探针。默认cap512，可通过reset_cache(new_cap)重建，容量溢出明确报错。最终增量构建验证实际触发probe/dense/common三个MACA源重编，前后扩展SHA-256均为`75176187077ed7f7720ac399d06844a50ff81c8d007b939fd5fc63461c3d1cce`，确认验收运行的二进制与交付构建一致。
+
+### **3.3 指针式权重装载、工厂与C++生成循环**
+
+- **目的**：避免跨语言张量序列化、重复词表权重以及逐Token返回Python执行模型。
+- **执行命令**：
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  python3 -u tests/gemma4/test_step3_2_layerwise_dense.py > build/gemma4-step3.2/layerwise.log 2>&1
+  python3 -u tests/gemma4/test_step3_2_keqv.py > build/gemma4-step3.2/keqv.log 2>&1
+  ```
+
+- **涉及文件与改动说明**：
+  - `python/infinilm/models/gemma4/loader.py`（新建）：safe_open(framework="pt",device="cpu")逐键读取；仅连续BF16张量通过data_ptr交给C++，0-D标量reshape为[1]；返回前同步每次复制，保证CPU源张量生命周期。拒绝未知文本键或错误类型，不静默漏载。
+  - `csrc/models/gemma4/gemma4_weights.{hpp,cpp}`（新建）：由配置生成所需权重形状，分配设备存储、连续片段H2D复制、校验完整性，并以运行时指针属性审计设备0及设备内存类型。
+  - `csrc/models/gemma4/gemma4_for_causal_lm.{hpp,cpp}`（新建）：继承宿主InfinilmModel，按现有宏注册gemma4及配置处理器；提供Runtime优先构造、权重树绑定、forward、reset_cache和forward_logits_at_last_token。额外提供完整C++ generate循环，以设备ArgMax选Token，只把8字节Token ID复制回主机做EOS控制；下一步ID直接从原设备缓冲进入前向。
+  - `csrc/models/gemma4/gemma4_decoder_bindings.cpp`（新建）：暴露装载、生成、探针、权重审计、缓存指针审计和工厂构造测试接口。
+  - `csrc/models/infinilm_model.hpp`（修改）：新增默认空的可选gemma4_multimodal_payload字段，纯文本不使用；当前严格路径对尚未接入的多模态载荷明确报错。
+  - `csrc/pybind11/bindings.cc`、`python/infinilm/__init__.py`（修改），新增`python/infinilm/models/__init__.py`与`python/infinilm/models/gemma4/__init__.py`：接入绑定及专用model_type路由。既有Xmake通配已自动编译全部新CPP与MACA文件；xmake.lua另补齐gemma4_dense_kernels.h依赖，避免仅改声明后未触发设备重编。
+- **关键参数与决策依据**：540个文本权重，9,257,138,758字节；跳过40个共享冗余投影、20个共享冗余k_norm、1411个多模态权重，合计覆盖原2011个张量。lm_head使用主Embedding同一设备地址，没有第二份词表矩阵。加载结束cpu_tensors=0。工厂小配置构造实际创建15个权重槽，类型和注册测试通过。当前宿主适配明确限定单设备metax:0、TP=1、PP=1和连续INT64[1,T]输入；不声称通用调度、图执行或其他缓存后端已验证。
+
+### **3.4 逐层、20题、拷贝监视与统一回归**
+
+- **目的**：用已有真实数据证明数值闭环及Decode没有隐式CPU数值路径。
+- **执行命令**：
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  g++ -shared -fPIC -std=c++17 -D_GLIBCXX_USE_CXX11_ABI=1 -I/opt/maca/include tests/gemma4/metax_decode_copy_guard.cpp -ldl -o build/gemma4-step3.2/libdecode_copy_guard.so
+  env LD_PRELOAD="$PWD/build/gemma4-step3.2/libdecode_copy_guard.so" python3 -u tests/gemma4/test_step3_2_text20_strict.py > build/gemma4-step3.2/text20.log 2>&1
+  bash scripts/gemma4/validate_step3_2.sh > build/gemma4-step3.2/validation.log 2>&1
+  ```
+
+- **涉及文件与改动说明**：`test_step3_2_layerwise_dense.py`（新建）严格检查原真值文本字段覆盖，导出设备快照做测试比对，并测试非法cache/token/生成容量；`test_step3_2_keqv.py`（新建）构造非单位k_norm权重的独立全局注意力，与官方模块比较，防止错误地把k_norm结果当作V；`test_step3_2_text20_strict.py`（新建）使用真实prompt索引和suite，统一top-k1、最多16新Token、EOS1/106，对比分歧时才启用调试logits下载并报告Top5与ULP边距；本次没有分歧。`metax_decode_copy_guard.cpp`（新建）外部拦截SDK同步/异步复制，独立统计生成调用内D2H次数、总字节与最大单次字节。D2H表示设备回主机复制。
+- **关键参数与决策依据**：S=16的40项字段全部比对；第15层rope_k来自第13层缓存探针，未伪造该层独立k_norm/v_norm。20/20严格一致，真实提示长度22–37个Token，共生成308个Token；实际D2H共2464字节，单次最大8字节。共享缓存35层指针审计通过。12个新增发射入口受检，合计已有及新增19个发射点全部宏覆盖；静态模型名与CPU回退标记均0。四套历史入口串行执行；未与扩展安装并发运行测试。
+
+### **3.5 单文件日志追加、提交与推送**
+
+- **目的**：保存源码、验收代码和真实定量结果。
+- **执行命令**：
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  git diff --check
+  git status --short
+  git add xmake.lua csrc/models/gemma4 csrc/models/infinilm_model.hpp csrc/pybind11/bindings.cc python/infinilm/__init__.py python/infinilm/models tests/gemma4/test_step3_2_layerwise_dense.py tests/gemma4/test_step3_2_text20_strict.py tests/gemma4/test_step3_2_keqv.py tests/gemma4/metax_decode_copy_guard.cpp scripts/gemma4/validate_step3_2.sh worklogs/WORKLOG.md
+  git diff --cached --check
+  git diff --cached --name-only
+  git commit -m "feat(gemma4): add strict native dense decoder and text generation"
+  git push origin feat/gemma4-metax
+  git rev-parse HEAD
+  git ls-remote origin refs/heads/feat/gemma4-metax
+  ```
+
+- **涉及文件与改动说明**：只追加worklogs/WORKLOG.md并更新顶部目录；旧日志内容保留。没有新增独立Step日志。既有忽略规则已放行验收脚本和Markdown日志。
+- **关键参数与决策依据**：检查暂存区无build、动态库、artifacts、模型权重、core dump或临时配置。源码推送后另用文档提交回填真实提交号；最终本地和远程一致性在交付时给出。
+
+## **4. 文件变更清单**
+
+| 文件路径 | 操作类型（新建/修改/删除） | 作用说明 |
+| ----- | -------------- | ---- |
+| `csrc/models/gemma4/kernels/gemma4_dense_kernels.h` | 新建 | 设备核函数公共声明 |
+| `csrc/models/gemma4/kernels/gemma4_dense_kernels.maca` | 新建 | 12个受检设备发射接口 |
+| `csrc/models/gemma4/kernels/gemma4_maca_compat.h` | 修改 | 转换函数命名空间修复 |
+| `csrc/models/gemma4/gemma4_weights.hpp`、`.cpp` | 新建 | 设备权重形状、装载与指针属性审计 |
+| `csrc/models/gemma4/gemma4_strict_decoder.hpp`、`.cpp` | 新建 | 单层算术、PLE、线性KV缓存及主前向 |
+| `csrc/models/gemma4/gemma4_for_causal_lm.hpp`、`.cpp` | 新建 | 宿主模型注册、控制接口及C++生成循环 |
+| `csrc/models/gemma4/gemma4_decoder_bindings.cpp` | 新建 | 设备模型、装载、探针及工厂测试绑定 |
+| `csrc/models/infinilm_model.hpp` | 修改 | 默认空的可选多模态载荷字段 |
+| `csrc/pybind11/bindings.cc` | 修改 | 注册设备模型绑定 |
+| `xmake.lua` | 修改 | 新设备头文件的增量构建依赖 |
+| `python/infinilm/__init__.py` | 修改 | 导出专用配置路由 |
+| `python/infinilm/models/__init__.py` | 新建 | 按model_type分发 |
+| `python/infinilm/models/gemma4/__init__.py`、`loader.py` | 新建 | 模型包及指针式权重装载 |
+| `tests/gemma4/test_step3_2_layerwise_dense.py` | 新建 | 真实微缩逐层对账 |
+| `tests/gemma4/test_step3_2_text20_strict.py` | 新建 | 20题C++贪婪严格对账 |
+| `tests/gemma4/test_step3_2_keqv.py` | 新建 | rawK分叉与工厂构造测试 |
+| `tests/gemma4/metax_decode_copy_guard.cpp` | 新建 | 外部Decode拷贝字节监视 |
+| `scripts/gemma4/validate_step3_2.sh` | 新建 | 统一五门禁及四套历史回归 |
+| `worklogs/WORKLOG.md` | 修改 | 追加完整日志与目录表 |
+
+## **5. 验收测试与定量门禁核对**
+
+- **验证命令**：
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  bash scripts/gemma4/validate_step3_2.sh > build/gemma4-step3.2/validation.log 2>&1
+  cat build/gemma4-step3.2/acceptance.json
+  ```
+
+- **门禁核对表**：
+
+| 序号 | 验收项 | 目标标准 | 实测结果（附关键原始输出） | 结论 |
+| -- | --- | ---- | ------------- | ----------- |
+| 1 | 设备权重、无回退、无硬编码 | cpu_tensors=0；40个共享冗余投影跳过；发射全受检；热路径仅控制标量D2H | 540权重/9257138758字节均metax:0；40投影+20Norm跳过；模型名/CPU标记0；19/19发射受检；308次D2H共2464字节，单次最大8字节；词嵌入/输出头同地址 | PASS |
+| 2 | 微缩逐层及rawK分叉 | 首层cos>0.99999，最终logits cos>0.9999，首Token一致；独立K=V测试通过 | 40项覆盖，首层cos=1.0000000000000004、max_abs=0；最终cos=0.999918973489433、max_abs=0.9375；首Token19697=19697；K=V cos=1、max_abs=0 | PASS |
+| 3 | 20题贪婪严格对齐 | 至少19/20，无Margin>2 ULP分歧 | 20/20逐Token100%一致，共308个生成Token；无分歧，未触发Top5差异诊断 | PASS |
+| 4 | 历史回归与子模块 | Step1.1、2.1、2.2、3.1全部通过，递归工作区干净 | 四入口均有对应ALL_GATES_PASS/ALL_5_GATES_PASS；递归状态检查成功；提交推送后主仓干净 | PASS |
+| 5 | 显存归零 | 860±2 MiB，较基线偏差≤2 MiB | baseline_mib=860、after_exit_mib=860、delta_mib=0 | PASS |
+
+权重驻留实测：
+
+| 审计字段 | 实测值 |
+| --- | --- |
+| `cpu_tensors` | 0 |
+| `device_bytes` | 9257138758 |
+| `embedding_ptr` | 140413954424832 |
+| `lm_head_ptr` | 140413954424832 |
+| `metax0_tensors` | 540 |
+| `loaded_text_weights` | 540 |
+| `skipped_shared_projections` | 40 |
+| `skipped_shared_norms` | 20 |
+| `skipped_multimodal` | 1411 |
+| `skipped_tied_head` | 0 |
+| `tied_lm_head_alias` | True |
+
+golden_micro逐层真实比对，cos以FP64计算，极接近1时可能出现约1e-15的浮点舍入偏差。未将中间误差隐藏为逐比特完全相等；硬门禁为首层cos>0.99999、最终Soft-Cap后cos>0.9999及首预测Token一致。40项均有限，无NaN/Inf。
+
+| 真值字段 | cos_sim | max_abs | 有限值 |
+| --- | --- | --- | --- |
+| `text_s16.embed_tokens` | 1 | 0 | True |
+| `text_s16.embed_tokens_per_layer` | 1.0000000000000002 | 0 | True |
+| `text_s16.layer_0.attn_out` | 0.99999999999999978 | 0 | True |
+| `text_s16.layer_0.k_norm` | 1 | 0 | True |
+| `text_s16.layer_0.output` | 1.0000000000000004 | 0 | True |
+| `text_s16.layer_0.q_norm` | 1 | 0 | True |
+| `text_s16.layer_0.rope_k` | 1 | 0 | True |
+| `text_s16.layer_0.rope_q` | 1 | 0 | True |
+| `text_s16.layer_0.v_norm` | 0.99999999999999989 | 0 | True |
+| `text_s16.layer_13.attn_out` | 0.99993164420834946 | 0.265625 | True |
+| `text_s16.layer_13.k_norm` | 0.99996281606805726 | 0.0078125 | True |
+| `text_s16.layer_13.output` | 0.99994371153287898 | 0.1875 | True |
+| `text_s16.layer_13.q_norm` | 0.99996174318834852 | 0.125 | True |
+| `text_s16.layer_13.rope_k` | 0.99996258024533735 | 0.0078125 | True |
+| `text_s16.layer_13.rope_q` | 0.99995967252826246 | 0.109375 | True |
+| `text_s16.layer_13.v_norm` | 0.99992651206726824 | 0.125 | True |
+| `text_s16.layer_14.attn_out` | 0.99992078229070525 | 0.25 | True |
+| `text_s16.layer_14.k_norm` | 0.99994420701187903 | 0.005859375 | True |
+| `text_s16.layer_14.output` | 0.99996038959774247 | 0.25 | True |
+| `text_s16.layer_14.q_norm` | 0.99996387527490604 | 0.125 | True |
+| `text_s16.layer_14.rope_k` | 0.99994418962398213 | 0.005859375 | True |
+| `text_s16.layer_14.rope_q` | 0.99996227729815002 | 0.15625 | True |
+| `text_s16.layer_14.v_norm` | 0.99992431187762498 | 0.171875 | True |
+| `text_s16.layer_15.attn_out` | 0.99991048152736195 | 0.25 | True |
+| `text_s16.layer_15.output` | 0.99995155052517892 | 0.5 | True |
+| `text_s16.layer_15.q_norm` | 0.99995385580971352 | 0.197265625 | True |
+| `text_s16.layer_15.rope_k` | 0.99996258024533735 | 0.0078125 | True |
+| `text_s16.layer_15.rope_q` | 0.99995156046458811 | 0.171875 | True |
+| `text_s16.layer_4.attn_out` | 0.99999065918168095 | 0.25 | True |
+| `text_s16.layer_4.k_norm` | 0.99999115849927156 | 0.001953125 | True |
+| `text_s16.layer_4.output` | 0.99999449123836426 | 0.5 | True |
+| `text_s16.layer_4.q_norm` | 0.99999421095115448 | 0.0625 | True |
+| `text_s16.layer_4.rope_k` | 0.9999909236638258 | 0.001953125 | True |
+| `text_s16.layer_4.rope_q` | 0.99999363758266646 | 0.125 | True |
+| `text_s16.layer_4.v_norm` | 0.9999893618043687 | 0.03125 | True |
+| `text_s16.logits_after_softcap` | 0.99991897348943304 | 0.9375 | True |
+| `text_s16.logits_before_softcap` | 0.99989920561552781 | 1.5 | True |
+| `text_s16.per_layer_model_projection` | 1.0000000000000002 | 0 | True |
+| `text_s16.per_layer_projection_norm` | 1.0000000000000004 | 0 | True |
+| `text_s16.ple_combined` | 1 | 0 | True |
+
+20题逐题结果：
+
+| 题号 | 生成Token数 | 逐Token严格一致 | 首分歧步 | 实测D2H次数/字节/单次最大字节 |
+| --- | --- | --- | --- | --- |
+| T01 | 16 | PASS | 无 | 16/128/8 |
+| T02 | 16 | PASS | 无 | 16/128/8 |
+| T03 | 16 | PASS | 无 | 16/128/8 |
+| T04 | 16 | PASS | 无 | 16/128/8 |
+| T05 | 16 | PASS | 无 | 16/128/8 |
+| T06 | 16 | PASS | 无 | 16/128/8 |
+| T07 | 16 | PASS | 无 | 16/128/8 |
+| T08 | 16 | PASS | 无 | 16/128/8 |
+| T09 | 16 | PASS | 无 | 16/128/8 |
+| T10 | 16 | PASS | 无 | 16/128/8 |
+| T11 | 16 | PASS | 无 | 16/128/8 |
+| T12 | 16 | PASS | 无 | 16/128/8 |
+| T13 | 16 | PASS | 无 | 16/128/8 |
+| T14 | 16 | PASS | 无 | 16/128/8 |
+| T15 | 16 | PASS | 无 | 16/128/8 |
+| T16 | 16 | PASS | 无 | 16/128/8 |
+| T17 | 16 | PASS | 无 | 16/128/8 |
+| T18 | 16 | PASS | 无 | 16/128/8 |
+| T19 | 16 | PASS | 无 | 16/128/8 |
+| T20 | 4 | PASS | 无 | 4/32/8 |
+
+全部20题逐Token100%一致，没有首分歧步，因此Top5分歧与Margin检查路径本轮未触发；不编造分歧数据。实际生成ID列表和参考列表保留在text20.json及text20.log中。
+
+原始输出位于`build/gemma4-step3.2/{layerwise.json,layerwise.log,keqv.json,keqv.log,text20.json,text20.log,source_audit.json,acceptance.json,validation.log,validation-build.log,step1_1-regression.log,step2_1-regression.log,step2_2-regression.log,step3_1-regression.log,after-smi.log}`，不纳入Git。
+
+## **6. 遇到的问题与解决记录**
+
+- **报错现象**：首次编译报`ambiguating new declaration of uint16_t f32_to_bf16(float)`。
+- **直接原因**：宿主utils.hpp与原Gemma4兼容头都在全局命名空间声明同名转换函数，返回类型不同。
+- **处理方法**：把Gemma4的两个转换函数移到gemma4命名空间；相关设备代码已在该空间，随后编译和历史回归通过。
+
+- **报错现象**：首次20题测试调用load_model时传入第二个位置参数，报`TypeError: load_model() takes 1 positional argument but 2 were given`。
+- **直接原因**：专用路由使用关键字配置参数。
+- **处理方法**：改为max_seq_len=512，重跑完成20题。
+
+- **报错现象**：一次工厂测试读取到旧扩展，随后在并发安装期间出现进程段错误。
+- **直接原因**：测试和扩展重建安装并发，测试映射的共享库被替换；这次结果未计入验收。
+- **处理方法**：先等待构建安装完成，再串行运行工厂、逐层、20题及全部回归。最终工厂测试15个权重槽、rawK分叉零误差，验收进程正常退出。
+
+- **报错现象**：补充字段完整性断言时发现缺少`text_s16.layer_15.rope_k`探针。
+- **直接原因**：该层复用源缓存，没有独立K投影；原探针只在拥有KV的层导出。
+- **处理方法**：仅调试模式导出实际来源缓存快照，并保持指针共享；补齐40项真值覆盖，未创建冗余投影或修改前向数值。
+
+- **报错现象**：中后层对账存在小量累计误差，最终Soft-Cap后max_abs=0.9375。
+- **直接原因**：独立FP32规约、设备Softmax和矩阵运算组合与官方实现存在舍入顺序差异；不能将此描述为全模型逐比特一致。
+- **处理方法**：如实记录40项指标；最终cos=0.999918973489433达到门禁，首Token一致，20条严格解码均完全一致，无Margin>2 ULP的分歧样例。
+
+- **报错现象**：HPCC/Mars、多模态执行、MoE执行、多卡、Ring/Paged Cache及通用调度图执行未验证。
+- **直接原因**：本步实现和硬件范围限定于MACA单设备短窗Dense文本路径，后续阶段功能尚未接入。
+- **处理方法**：运行入口对尚不支持的配置或载荷明确报错，保留后续扩展字段与控制接口，不宣称未执行功能通过。
+
+## **7. 下一步衔接**
+
+- **已就绪的输出物**：可装载真实文本权重并在C++执行Prefill/Decode的原生模型、reset_cache(new_cap)、forward_logits_at_last_token、逐层调试探针、Shared-KV指针审计、20题严格对齐结果及完整验收入口。
+- **下一步计划**：下一步编号及工程范围以用户后续指令为准；接入缓存升级或多模态前先复跑本步门禁，保持RoPE非连续切片、rawK分叉、PLE及共享缓存语义不变。本轮不提前实施未给定步骤。
