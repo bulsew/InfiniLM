@@ -12,6 +12,7 @@
 | Step 2.2 | 已完成 | 7e36b60 |
 | Step 3.1 | 已完成 | 5f3b9ef |
 | Step 3.2 | 已完成 | 4a1cb02 |
+| Step 4.1 | 已完成 | 待回填源码提交 |
 
 ---
 
@@ -2114,3 +2115,276 @@ golden_micro逐层真实比对，cos以FP64计算，极接近1时可能出现约
 
 - **已就绪的输出物**：可装载真实文本权重并在C++执行Prefill/Decode的原生模型、reset_cache(new_cap)、forward_logits_at_last_token、逐层调试探针、Shared-KV指针审计、20题严格对齐结果及完整验收入口。
 - **下一步计划**：下一步编号及工程范围以用户后续指令为准；接入缓存升级或多模态前先复跑本步门禁，保持RoPE非连续切片、rawK分叉、PLE及共享缓存语义不变。本轮不提前实施未给定步骤。
+
+---
+
+# **工作日志：Step 4.1 — 双模异构 Ring/全局 KV Cache、Shared-KV 与超窗 Prefill**
+
+## **1. 基本信息**
+
+| 字段 | 内容 |
+| ---- | -------------------------------------- |
+| 所属阶段 | Phase 4（对应里程碑 M11 与 M14.1）；Phase 3（M9–M10）已在Step 3.2完成 |
+| 执行状态 | 已完成 |
+| 运行环境 | x86_64 / MetaX C550，Wavefront=64 / MACA 3.10.2.6 / mxcc 1.0.0，-x maca / Python 3.12.11 / PyTorch 2.10.0+metax3.10.2.6 / Transformers 5.24.1 / ABI=1 |
+| 前置依赖 | Step 3.2（确认已满足），源码4a1cb02、目录表c9d084c；完整本地模型、四份真实配置与全部历史验收入口可用 |
+
+## **2. 这一步干了什么（目标与结果摘要）**
+
+- Gemma4KVCache是独立管理注意力键值张量的C++类。本步将滑窗层改为固定W个槽位的Ring Cache，即按绝对位置对W取模写入的循环缓冲；全局层保留按max_cache_len分配的线性缓冲。
+- Shared-KV消费者不分配独立设备存储，读取函数直接返回生产层K/V与元数据。每个自有滑窗层使用独立int32位置表切片，避免第一层更新后影响尚未更新的其他层。
+- 对超窗Prefill保留完整瞬态KV，待所有层及共享消费者完成后同步并释放；已在真实模型的600/1050长度输入加64步Decode中验证。Prefill表示一次处理输入序列；Decode表示逐步追加生成Token。
+- 四模型精确账本、W=1024设备边界单测、六组真实长上下文Ring/线性对照、三组HF eager抽样及所有历史回归通过；快速重置不分配/释放设备内存，也不复制位置表回主机或从主机上传。
+- 若在超窗Prefill中只保留末W个KV，早期Query及后续共享消费者会读到被覆盖的数据；若不记录绝对位置，绕回后可能错误地把旧槽当作当前可见Key。本步以位置表、发布顺序断言和完整瞬态缓冲解决这些具体问题。
+
+## **3. 具体怎么干的（按执行顺序逐项记录）**
+
+### **3.1 实查并实测官方滑窗边界**
+
+- **目的**：以本机Transformers源码和实际掩码确定槽位容量及不等式。
+- **执行命令**：所有远程项目命令组均先加载恢复脚本。
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  git status --short
+  cat AGENTS.md
+  cat csrc/models/gemma4/gemma4_strict_decoder.hpp
+  cat csrc/models/gemma4/gemma4_strict_decoder.cpp
+  python3 - <<'PY'
+  import inspect,torch
+  from transformers.masking_utils import sliding_window_causal_mask_function
+  print(inspect.getsourcelines(sliding_window_causal_mask_function)[1])
+  print(inspect.getsource(sliding_window_causal_mask_function))
+  fn=sliding_window_causal_mask_function(512)
+  for q in [0,511,512,513,1024]:
+      k=torch.arange(1100)
+      visible=fn(torch.tensor(0),torch.tensor(0),torch.tensor(q),k)
+      print(q,int(visible.sum()),k[visible][0].item(),k[visible][-1].item())
+  PY
+  ```
+
+- **涉及文件与改动说明**：读取本机`modeling_gemma4.py`及`masking_utils.py`，未修改官方源码。测试再次用等分数Softmax验证非零权重个数与掩码一致；Softmax是将有效分数归一化为概率的算子。
+- **关键参数与决策依据**：官方可见条件为`pos_s >= 0 && pos_s <= q_pos && q_pos-pos_s < W`，包含自身共最多W个Key，不是W+1。精确源码位置及实测结果如下。
+
+| 项目 | 实测值 |
+| --- | --- |
+| `sliding_window_overlay` | `/opt/conda/lib/python3.12/site-packages/transformers/masking_utils.py` 第90–99行 |
+| `sliding_window_causal_mask_function` | `/opt/conda/lib/python3.12/site-packages/transformers/masking_utils.py` 第132–136行 |
+| q_pos=0，W=512 | 非零权重1个，Key范围[0,0] |
+| q_pos=511，W=512 | 非零权重512个，Key范围[0,511] |
+| q_pos=512，W=512 | 非零权重512个，Key范围[1,512] |
+| q_pos=513，W=512 | 非零权重512个，Key范围[2,513] |
+| q_pos=1024，W=512 | 非零权重512个，Key范围[513,1024] |
+
+### **3.2 实现独立缓存、位置表和瞬态锚点**
+
+- **目的**：区分自有滑窗、自有全局和共享消费者，并保护超窗Prefill全过程所需数据。
+- **执行命令**：源码写入后实际编译安装。
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  clang-format -i csrc/models/gemma4/gemma4_kv_cache.hpp csrc/models/gemma4/gemma4_kv_cache.cpp csrc/models/gemma4/gemma4_strict_decoder.hpp csrc/models/gemma4/gemma4_strict_decoder.cpp csrc/models/gemma4/gemma4_cache_bindings.cpp csrc/models/gemma4/kernels/gemma4_cache_kernels.h csrc/models/gemma4/kernels/gemma4_cache_kernels.maca
+  bash scripts/gemma4/build_infinilm.sh > build/gemma4-step4.1/build.log 2>&1
+  ```
+
+- **涉及文件与改动说明**：
+  - `csrc/models/gemma4/gemma4_kv_cache.hpp`、`gemma4_kv_cache.cpp`（新建）：实现begin_step、write、get_layer_kv、finish_step、clear_prefill_transient、reset_cursor_only及审计。
+  - `csrc/models/gemma4/kernels/gemma4_cache_kernels.h`、`gemma4_cache_kernels.maca`（新建）：五个受检入口，分别写入K/V、更新位置表、按绝对时间顺序提取GQA输入、按位置表掩码、逐比特比较完整logits。GQA表示多个查询头共享同一组键值头。
+  - `csrc/models/gemma4/gemma4_strict_decoder.hpp`、`gemma4_strict_decoder.cpp`（修改）：以独立缓存替换原head-major线性map，默认使用Ring；前向开始/结束执行缓存状态契约，最后释放瞬态KV。
+- **关键参数与决策依据**：
+  - 自有滑窗K_rot/V物理布局均为`[W,H_kv,D]`、BF16；全局层为`[max_cache_len,H_kv,D]`。BF16是16位浮点格式。
+  - 环形写入只处理当前批末`min(T,W)`个位置，因此超窗Prefill的每个物理槽只有一个线程写入，不存在同批多轮取模写的竞争。
+  - 每个自有滑窗层有独立`int32[W]`切片，全部切片在一个设备arena中连续分配。arena是承载多个固定切片的一块缓冲；重置仅一次设备memset置为-1。
+  - 同一流内顺序为：写本层K/V→发布本层位置→本层读取→后续共享消费者读取。每层updated_until必须等于本步结束位置，共享消费者若在生产者发布前读取会抛异常。
+  - T>W且pos=0时，将每个自有滑窗层完整`[T,H_kv,D]`保存到prefill_transient_kv_，供本层及全部后续消费者使用；只将尾W个KV写入Ring。finish_step在所有层完成后同步流并clear，实际释放临时K/V。
+  - 当前支持首次完整Prefill及之后T=1追加；非零pos的多Token分块追加明确报错，不声称chunked prefill已经实现。
+  - 每个核函数256线程，所有新发射均执行GEMMA4_CHECK_KERNEL_LAUNCH。比较核同时拒绝NaN/Inf，避免相同NaN位模式被误记为数值误差0。
+
+### **3.3 绑定、线性对照及快速重置**
+
+- **目的**：提供独立缓存账本和可复现的逐比特等价性检查。
+- **执行命令**：
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  g++ -shared -fPIC -std=c++17 -D_GLIBCXX_USE_CXX11_ABI=1 -I/opt/maca/include tests/gemma4/metax_cache_copy_guard.cpp -ldl -o build/gemma4-step4.1/libcache_copy_guard.so
+  env LD_PRELOAD="$PWD/build/gemma4-step4.1/libcache_copy_guard.so" python3 -u tests/gemma4/test_step4_1_ring_and_shared_kv.py > build/gemma4-step4.1/cache.log 2>&1
+  ```
+
+- **涉及文件与改动说明**：
+  - `csrc/models/gemma4/gemma4_cache_bindings.cpp`（新建）：提供独立Gemma4KVCache构造、实际get_layer_kv指针读取、账本、重置计时、设备写入/提取测试及C++完整模型对照。
+  - `csrc/models/gemma4/gemma4_decoder_bindings.cpp`（修改）：提供cache_audit、reset_cursor_only、仅测试用set_linear_reference，保留旧cache_pointer_audit字段以兼容Step 3.2。
+  - `csrc/models/gemma4/gemma4_for_causal_lm.cpp`（修改）：请求生成时使用快速游标重置，不重新分配缓存或重算RoPE常量。
+  - `csrc/pybind11/bindings.cc`、`xmake.lua`（修改）：注册新绑定、补齐新设备头依赖；沿用原有ABI=1及--no-build-isolation --no-deps安装，不替换定制PyTorch。
+- **关键参数与决策依据**：
+  - 线性参考确实保留本轮全部历史KV，不覆盖旧槽；在Decode读取时，两模式都按真实时间顺序提取同一有效窗口，具有相同GEMM/Softmax尺寸与归约顺序。没有用全前缀矩阵里额外零掩码列所造成的不同归约形状充当误差来源。
+  - 长Prefill的两模式均提供完整T个KV，逐Query因果/窗口掩码；超窗瞬态是否释放另行断言。参考模型与被测模型共享只读设备权重，缓存和工作区独立。
+  - 比较在C++内对每步262144个logit原始BF16位模式执行设备核检查，并排除非有限值；只回传8字节结果标志和Token控制值。普通生成热路径另用独立拷贝监视，不把调试比较旗标混入生产计数。
+  - reset_cursor_only不更换KV或位置表地址；位置表由设备memset清除，CPU仅重置标量和主机层状态。计时包含每次设备同步，预热10次后计量100次，完整min/median/p95/max均保留。
+
+### **3.4 六项验收与全部历史回归**
+
+- **目的**：验证物理字节、共享指针、绕回、超窗锚点、HF一致性、无回退及显存释放。
+- **执行命令**：
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  bash -n scripts/gemma4/validate_step4_1.sh
+  git diff --check
+  bash scripts/gemma4/validate_step4_1.sh > build/gemma4-step4.1/validation.log 2>&1
+  cat build/gemma4-step4.1/acceptance.json
+  ```
+
+- **涉及文件与改动说明**：`tests/gemma4/test_step4_1_ring_and_shared_kv.py`（新建）完成官方边界实测、四模型真实配置独立分配、共享指针及空拥有者检查、重置指针/延迟/SDK分配监视、W1024设备单测、真实模型六组长跑与HF eager抽样。`tests/gemma4/metax_cache_copy_guard.cpp`（新建）拦截SDK复制及分配/释放，记录D2H最大字节、H2D总字节及malloc/free次数。`scripts/gemma4/validate_step4_1.sh`（新建）统一执行六门禁；调用Step 3.2入口实际重跑其内含的Step 1.1/2.1/2.2/3.1，再逐一核对五份新日志的时间和完成标记，避免重复顶层执行同一嵌套测试。
+- **关键参数与决策依据**：长输入使用T01真实Token编号序列确定性重复构造，不冒充已有黄金卷中的长Prompt。对照模式固定执行64步，不因EOS提前停止；普通生成仍遵守EOS。真实模型max_cache_len=2048，Prefill长度511/512/513/600/1023/1050，各64步Decode并比较65行完整logits，共390行、102236160个BF16元素逐比特一致。W1024设备单测实际覆盖绝对位置1023/1024/1025/2048。HF eager在513/600/1050长度上比较Prefill logits和最多2个生成Token，首Token及所有实际生成Token一致，cos均>0.9999。正常Decode最大单次D2H=8字节。四模型每份100次重置均不触发设备分配、释放或H2D复制，最大耗时<0.3ms。
+
+### **3.5 单文件日志、提交及GitHub校验**
+
+- **目的**：保存源码、测试、精确账本和真实终端结果。
+- **执行命令**：
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  git diff --check
+  git status --short
+  git add csrc/models/gemma4 csrc/pybind11/bindings.cc xmake.lua scripts/gemma4/validate_step4_1.sh tests/gemma4/test_step4_1_ring_and_shared_kv.py tests/gemma4/metax_cache_copy_guard.cpp worklogs/WORKLOG.md
+  git diff --cached --check
+  git diff --cached --name-only
+  git commit -m "feat(gemma4): add ring and shared KV cache with prefill transients"
+  git push origin feat/gemma4-metax
+  git rev-parse HEAD
+  git ls-remote origin refs/heads/feat/gemma4-metax
+  ```
+
+- **涉及文件与改动说明**：只向worklogs/WORKLOG.md追加本节并更新顶部目录，保留原文；AGENTS.md单文件规范继续有效，既有gitignore已放行验收脚本和日志。
+- **关键参数与决策依据**：暂存区不含build、动态库、artifacts或下载配置；源码推送后用独立文档提交回填真实提交号，并核对最终本地和远程HEAD一致。
+
+## **4. 文件变更清单**
+
+| 文件路径 | 操作类型（新建/修改/删除） | 作用说明 |
+| ----- | -------------- | ---- |
+| `csrc/models/gemma4/gemma4_kv_cache.hpp` | 新建 | 独立缓存、层视图、事务与审计接口 |
+| `csrc/models/gemma4/gemma4_kv_cache.cpp` | 新建 | Ring/全局/共享分配、瞬态KV、快速重置 |
+| `csrc/models/gemma4/kernels/gemma4_cache_kernels.h` | 新建 | 五个设备核函数声明 |
+| `csrc/models/gemma4/kernels/gemma4_cache_kernels.maca` | 新建 | 写入、位置表、提取、掩码及比较 |
+| `csrc/models/gemma4/gemma4_cache_bindings.cpp` | 新建 | 独立缓存及C++真实模型对照绑定 |
+| `csrc/models/gemma4/gemma4_strict_decoder.hpp` | 修改 | 缓存成员及借用流所有权声明 |
+| `csrc/models/gemma4/gemma4_strict_decoder.cpp` | 修改 | 接入KV事务、读取视图、掩码及瞬态释放 |
+| `csrc/models/gemma4/gemma4_for_causal_lm.cpp` | 修改 | 生成入口使用快速重置 |
+| `csrc/models/gemma4/gemma4_decoder_bindings.cpp` | 修改 | 审计/模式/重置及旧接口兼容 |
+| `csrc/pybind11/bindings.cc` | 修改 | 注册新缓存绑定 |
+| `xmake.lua` | 修改 | 新设备头文件依赖 |
+| `tests/gemma4/test_step4_1_ring_and_shared_kv.py` | 新建 | 六项真实定量验收 |
+| `tests/gemma4/metax_cache_copy_guard.cpp` | 新建 | SDK复制及分配/释放监视 |
+| `scripts/gemma4/validate_step4_1.sh` | 新建 | 统一验收及五个历史入口证据检查 |
+| `worklogs/WORKLOG.md` | 修改 | 本步日志、精确表格及目录表 |
+
+## **5. 验收测试与定量门禁核对**
+
+- **验证命令**：
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  bash scripts/gemma4/validate_step4_1.sh > build/gemma4-step4.1/validation.log 2>&1
+  cat build/gemma4-step4.1/acceptance.json
+  ```
+
+- **门禁核对表**：
+
+| 序号 | 验收项 | 目标标准 | 实测结果（附关键原始输出） | 结论 |
+| -- | --- | ---- | ------------- | ----------- |
+| 1 | 官方边界 | 直接源码与小张量一致 | `0<=q_pos-kv_pos<W`；q=512时512个非零权重，范围1–512；q=1024时范围513–1024 | PASS |
+| 2 | 四模型物理账本及重置 | 滑窗与最大容量解耦，共享0字节，重置<0.3ms且不分配 | 四模型字节公式全相符；31B滑窗838860800B，容量1024→4096增量0；共享指针相等；每款100次重置max<0.3ms，SDK malloc/free/H2D均0 | PASS |
+| 3 | 首次/多次绕回及超窗Prefill | 真实模型逐Token、逐比特一致；瞬态释放；W1024通过 | 六组各64步，共390行完整logits/102236160个BF16元素位模式相同且有限；600/1050结束瞬态0；HF三组Token一致；1023/1024/1025/2048设备边界通过 | PASS |
+| 4 | 静态约束与受检发射 | 名称/CPU标记0，全发射受检，D2H最大8B | 两种扫描均0；24/24发射受检；普通生成16个Token，最大单次D2H=8B | PASS |
+| 5 | 全历史与子模块 | 五入口全部PASS，20题仍20/20，递归工作区干净 | Step1.1/2.1/2.2/3.1/3.2对应标记齐全，时间为本轮；text20=20/20；递归状态检查成功；提交后主仓干净 | PASS |
+| 6 | 显存归零 | 860±2MiB，较基线偏差≤2MiB | baseline_mib=860、after_exit_mib=860、delta_mib=0 | PASS |
+
+四模型账本，所有单位均为字节。sliding_bytes/global_bytes计K和V的BF16实体缓冲；位置表metadata单列，physical_total包含该metadata，不把模型权重或解码器工作区混入KV模块账本。31B的800MiB指K/V数据本身，另有204800字节位置表。
+
+| 模型 | 滑窗K/V，cap1024与4096相同 | 全局K/V，cap1024 | 全局K/V，cap4096 | 共享独立字节/层数 | 位置表字节 | cap4096物理总字节 |
+| --- | --- | --- | --- | --- | --- | --- |
+| gemma-4-E2B-it | 6291456 | 6291456 | 25165824 | 0 / 20 | 24576 | 31481856 |
+| gemma-4-E4B-it | 20971520 | 16777216 | 67108864 | 0 / 18 | 40960 | 88121344 |
+| gemma-4-31B-it | 838860800 | 83886080 | 335544320 | 0 / 0 | 204800 | 1174609920 |
+| gemma-4-26B-A4B-it | 209715200 | 20971520 | 83886080 | 0 / 0 | 102400 | 293703680 |
+
+快速重置实际延迟（每款100次，包含每次流同步）：
+
+| 模型 | 次数 | min ms | median ms | p95 ms | max ms | malloc/free/H2D字节 | 指针不变 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| gemma-4-E2B-it | 100 | 0.019044 | 0.027021 | 0.033038 | 0.062354 | 0/0/0 | 是 |
+| gemma-4-E4B-it | 100 | 0.02023 | 0.021999 | 0.027734 | 0.071081 | 0/0/0 | 是 |
+| gemma-4-31B-it | 100 | 0.025064 | 0.029128 | 0.036916 | 0.15396 | 0/0/0 | 是 |
+| gemma-4-26B-A4B-it | 100 | 0.021834 | 0.024135 | 0.028626 | 0.031754 | 0/0/0 | 是 |
+
+六组真实模型逐比特对照：
+
+| Prefill T | Decode步数 | 完整logits比较行数 | Token序列相同 | logits max_abs | 瞬态峰值B | Prefill结束瞬态B | Decode结束瞬态B |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 511 | 64 | 65 | 是 | 0.0 | 0 | 0 | 0 |
+| 512 | 64 | 65 | 是 | 0.0 | 0 | 0 | 0 |
+| 513 | 64 | 65 | 是 | 0.0 | 6303744 | 0 | 0 |
+| 600 | 64 | 65 | 是 | 0.0 | 7372800 | 0 | 0 |
+| 1023 | 64 | 65 | 是 | 0.0 | 12570624 | 0 | 0 |
+| 1050 | 64 | 65 | 是 | 0.0 | 12902400 | 0 | 0 |
+
+W=1024设备缓存单测：
+
+| W | 最后绝对位置 | max_abs | 原始位模式一致 |
+| --- | --- | --- | --- |
+| 1024 | 1022 | 0.0 | True |
+| 1024 | 1023 | 0.0 | True |
+| 1024 | 1024 | 0.0 | True |
+| 1024 | 1025 | 0.0 | True |
+| 1024 | 2047 | 0.0 | True |
+| 1024 | 2048 | 0.0 | True |
+| 1024 | 2049 | 0.0 | True |
+
+HF eager抽样：
+
+| Prefill T | HF实际生成Token | 原生Token | cos_sim | max_abs | Token一致 |
+| --- | --- | --- | --- | --- | --- |
+| 513 | [238468, 237501] | [238468, 237501] | 0.99999740003251014 | 0.5 | True |
+| 600 | [123367, 71216] | [123367, 71216] | 0.99999460284692931 | 0.75 | True |
+| 1050 | [106] | [106] | 0.99998652490552598 | 0.421875 | True |
+
+普通生成SDK监视（该窗口还包含新形状的InfiniOps元数据和Token工作缓冲分配；零分配要求针对上表的reset_cursor_only，不能把两类窗口混为一项）：
+
+| 字段 | 实测值 |
+| --- | --- |
+| d2h | 16 |
+| d2h_bytes | 128 |
+| max_d2h | 8 |
+| h2d_bytes | 1360 |
+| allocs | 17 |
+| frees | 0 |
+
+原始记录保留在`build/gemma4-step4.1/{cache.json,cache.log,acceptance.json,validation.log,validation-build.log,step1_1-regression.log,step2_1-regression.log,step2_2-regression.log,step3_1-regression.log,step3_2-regression.log,after-smi.log}`，构建输出不提交。最终标记：`STEP_4_1_ALL_6_GATES_PASS`。
+
+## **6. 遇到的问题与解决记录**
+
+- **报错现象**：初次编译报告`use of undeclared identifier 'INFINITY'`；随后一次编译报告cache_gather参数类型不匹配。
+- **直接原因**：新设备文件缺少cmath头；gather声明少写了一个整数容量参数。
+- **处理方法**：补齐头文件及声明，与定义和调用统一；随后编译安装成功，全部设备核函数实际执行通过。
+
+- **报错现象**：第一轮六组对照完成后继续普通生成，报`[Gemma4 Kernel Launch Error] dense_binary: invalid resource handle`。
+- **直接原因**：临时参考解码器独占流被销毁，而同一线程的底层BLAS资源仍关联该参考流，后续切换执行暴露无效句柄。
+- **处理方法**：为StrictDecoder显式区分拥有流和借用流；测试参考解码器借用被测模型流并串行执行，析构时不销毁借用流。独立缓存和工作区仍保留，数据比较没有复用同一份缓存。修复后同一模型先完成全部长跑再普通生成，最后HF抽样与历史回归均正常。
+
+- **报错现象**：验收重启时出现被替代的旧子进程仍存活。
+- **直接原因**：只终止父验收shell不会自动终止已启动的子验收进程。
+- **处理方法**：核对命令行及父子关系后，仅停止本任务创建的被替代进程树；确认mx-smi为860MiB且无GPU进程，再从头串行执行最终统一验收。被中断轮次不计入通过结果。
+
+- **报错现象**：初版逐比特比较没有显式检查非有限值，存在相同NaN位模式被视为相等的测试缺口；未观察到实际NaN。
+- **直接原因**：只比较uint16位模式不能单独证明数值差为0。
+- **处理方法**：比较核额外检查两边isfinite，任何NaN/Inf均令本步失败；以该最终版本完成390行logits比较。
+
+- **报错现象**：非零pos的多Token分块追加及HPCC/Mars验证未执行。
+- **直接原因**：本步实现首次完整Prefill加单TokenDecode；当前机器无HPCC/Mars SDK。
+- **处理方法**：分块追加入口明确报错；本步硬件结论仅覆盖MACA/MetaX。HF只做明确列出的三组抽样，不声称与HF全部长跑逐比特一致；逐比特要求由独立Ring/全历史线性对照完成。
+
+## **7. 下一步衔接**
+
+- **已就绪的输出物**：独立双模KV模块、零独立存储的共享视图、设备绝对位置表、完整超窗Prefill瞬态保护、快速重置、只读精确账本及六门禁验收入口；Step 3.2的20题严格结果仍保持20/20。
+- **下一步计划**：Step 4.2的具体范围以用户后续指令为准；继续前复核窗口严格小于W、单层发布顺序、瞬态释放时机和共享源几何，不提前实施未给定步骤。

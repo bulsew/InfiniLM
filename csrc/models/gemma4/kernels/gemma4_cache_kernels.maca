@@ -1,0 +1,72 @@
+#include "gemma4_cache_kernels.h"
+#include <algorithm>
+#include <cmath>
+namespace gemma4 {
+namespace {
+constexpr int B = 256;
+unsigned blocks(size_t n) { return std::min<size_t>((n + B - 1) / B, 4096); }
+// Source is token-major [T,K,D]. The physical destination is [slots,K,D].
+// Only the last W tokens are written in a long prefill, so each slot has a
+// unique writer even when T > W. Its complete source is retained separately.
+__global__ void write_k(const gemma4_bf16 *x, gemma4_bf16 *y, int T, int K, int D, int cap, int pos, bool ring) {
+    int first = ring ? max(0, T - cap) : 0;
+    size_t n = size_t(T - first) * K * D;
+    for (size_t i = size_t(blockIdx.x) * B + threadIdx.x; i < n; i += size_t(B) * gridDim.x) {
+        int t = first + i / (K * D), j = i % (K * D), slot = ring ? (pos + t) % cap : pos + t;
+        y[size_t(slot) * K * D + j] = x[size_t(t) * K * D + j];
+    }
+}
+__global__ void positions_k(int32_t *p, int T, int cap, int pos) {
+    int first = max(0, T - cap);
+    for (int i = blockIdx.x * B + threadIdx.x; i < T - first; i += B * gridDim.x) {
+        int absolute = pos + first + i;
+        p[absolute % cap] = absolute;
+    }
+}
+__global__ void gather_k(const gemma4_bf16 *x, gemma4_bf16 *y, int N, int Q, int K, int D, int first, int cap, bool ring) {
+    for (size_t i = size_t(blockIdx.x) * B + threadIdx.x; i < size_t(Q) * N * D; i += size_t(B) * gridDim.x) {
+        int d = i % D, t = i / D % N, q = i / (D * N);
+        int absolute = first + t, slot = ring ? absolute % cap : absolute;
+        y[i] = x[(size_t(slot) * K + q / (Q / K)) * D + d];
+    }
+}
+__global__ void mask_k(gemma4_bf16 *x, const int32_t *p, int Q, int T, int N, int qpos, int first, int W) {
+    for (size_t i = size_t(blockIdx.x) * B + threadIdx.x; i < size_t(Q) * T * N; i += size_t(B) * gridDim.x) {
+        int j = i % N, q = i / N % T;
+        int stored = p[(first + j) % W];
+        int absolute = qpos + q;
+        if (!(stored >= 0 && stored <= absolute && absolute - stored < W)) {
+            x[i] = f32_to_bf16(-INFINITY);
+        }
+    }
+}
+__global__ void compare_k(const gemma4_bf16 *a, const gemma4_bf16 *b, int64_t *out, size_t n) {
+    for (size_t i = size_t(blockIdx.x) * B + threadIdx.x; i < n; i += size_t(B) * gridDim.x) {
+        auto pa = reinterpret_cast<const uint16_t *>(a), pb = reinterpret_cast<const uint16_t *>(b);
+        if (pa[i] != pb[i] || !isfinite(bf16_to_f32(a[i])) || !isfinite(bf16_to_f32(b[i]))) {
+            atomicExch(reinterpret_cast<unsigned long long *>(out), 1ULL);
+        }
+    }
+}
+} // namespace
+void cache_write(const gemma4_bf16 *x, gemma4_bf16 *y, int T, int K, int D, int cap, int pos, bool ring, gemma4Stream_t st) {
+    write_k<<<blocks(size_t(std::min(T, cap)) * K * D), B, 0, st>>>(x, y, T, K, D, cap, pos, ring);
+    GEMMA4_CHECK_KERNEL_LAUNCH(st, "cache_write");
+}
+void cache_positions(int32_t *p, int T, int cap, int pos, gemma4Stream_t st) {
+    positions_k<<<blocks(std::min(T, cap)), B, 0, st>>>(p, T, cap, pos);
+    GEMMA4_CHECK_KERNEL_LAUNCH(st, "cache_positions");
+}
+void cache_gather(const gemma4_bf16 *x, gemma4_bf16 *y, int N, int Q, int K, int D, int first, int cap, bool ring, gemma4Stream_t st) {
+    gather_k<<<blocks(size_t(Q) * N * D), B, 0, st>>>(x, y, N, Q, K, D, first, cap, ring);
+    GEMMA4_CHECK_KERNEL_LAUNCH(st, "cache_gather");
+}
+void cache_ring_mask(gemma4_bf16 *x, const int32_t *p, int Q, int T, int N, int qpos, int first, int W, gemma4Stream_t st) {
+    mask_k<<<blocks(size_t(Q) * T * N), B, 0, st>>>(x, p, Q, T, N, qpos, first, W);
+    GEMMA4_CHECK_KERNEL_LAUNCH(st, "cache_ring_mask");
+}
+void cache_compare(const gemma4_bf16 *a, const gemma4_bf16 *b, int64_t *out, size_t n, gemma4Stream_t st) {
+    compare_k<<<blocks(n), B, 0, st>>>(a, b, out, n);
+    GEMMA4_CHECK_KERNEL_LAUNCH(st, "cache_compare");
+}
+} // namespace gemma4

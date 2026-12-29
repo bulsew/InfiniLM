@@ -1,5 +1,6 @@
 #ifdef GEMMA4_WITH_METAX
 #include "gemma4_strict_decoder.hpp"
+#include "kernels/gemma4_cache_kernels.h"
 #include "kernels/gemma4_dense_kernels.h"
 #include <cmath>
 #include <cstring>
@@ -7,17 +8,25 @@ namespace gemma4 {
 namespace {
 infini::ops::Tensor tensor(const gemma4_bf16 *p, std::vector<int64_t> s) { return infini::ops::Tensor{const_cast<gemma4_bf16 *>(p), s, infini::ops::DataType::kBFloat16, {infini::ops::Device::Type::kMetax, 0}}; }
 } // namespace
-StrictDecoder::StrictDecoder(Gemma4Config c, int cap) : config(std::move(c)), weights(config) {
+StrictDecoder::StrictDecoder(Gemma4Config c, int cap, gemma4Stream_t borrowed_stream) : config(std::move(c)), weights(config) {
     if (config.enable_moe_block || config.attention_bias || config.hidden_activation != "gelu_pytorch_tanh") {
         throw std::runtime_error("strict dense decoder requires bias-free dense tanh-GELU configuration");
     }
-    runtime_check(gemma4StreamCreate(&stream), "create decoder stream");
+    if (borrowed_stream) {
+        stream = borrowed_stream;
+        owns_stream = false;
+    } else {
+        runtime_check(gemma4StreamCreate(&stream), "create decoder stream");
+    }
     reset_cache(cap);
 }
 StrictDecoder::~StrictDecoder() {
     if (stream) {
         gemma4StreamSynchronize(stream);
-        gemma4StreamDestroy(stream);
+        kv_cache.reset();
+        if (owns_stream) {
+            gemma4StreamDestroy(stream);
+        }
     }
 }
 gemma4_bf16 *StrictDecoder::buffer(const std::string &n, size_t count) {
@@ -34,19 +43,21 @@ void StrictDecoder::reset_cache(int cap) {
     runtime_check(gemma4StreamSynchronize(stream), "reset cache");
     capacity = cap;
     position = 0;
-    cache_k.clear();
-    cache_v.clear();
+    kv_cache = std::make_unique<Gemma4KVCache>(config, cap, stream, linear_reference);
     probes.clear();
     probe_owners.clear();
-    for (auto &s : config.layer_specs) {
-        if (s.owns_kv) {
-            auto key = std::to_string(s.layer_idx);
-            size_t bytes = size_t(s.num_kv_heads) * cap * s.head_dim * 2;
-            cache_k[key] = std::make_shared<DeviceBuffer>(bytes);
-            cache_v[key] = std::make_shared<DeviceBuffer>(bytes);
-        }
-    }
     prepare_rope();
+}
+void StrictDecoder::reset_cursor_only() {
+    kv_cache->reset_cursor_only();
+    position = 0;
+}
+void StrictDecoder::set_linear_reference(bool yes) {
+    if (position) {
+        throw std::runtime_error("change cache mode only before forward");
+    }
+    linear_reference = yes;
+    reset_cache(capacity);
 }
 void StrictDecoder::prepare_rope() {
     cosines.clear();
@@ -125,21 +136,25 @@ gemma4_bf16 *StrictDecoder::attention(const LayerSpec &s, gemma4_bf16 *x, int T,
         auto kp = buffer("kp_probe", size_t(T) * K * D);
         dense_pack_q(kr, kp, T, K, D, stream);
         probe(tag + "rope_k", kp, {1, K, T, D});
-        dense_cache(kr, cache_k.at(std::to_string(s.layer_idx))->bf(), T, K, D, capacity, pos, stream);
-        dense_cache(vn, cache_v.at(std::to_string(s.layer_idx))->bf(), T, K, D, capacity, pos, stream);
+        kv_cache->write(s.layer_idx, kr, vn, T, pos);
     }
-    auto source = std::to_string(s.kv_source_layer_idx);
+    const auto view = kv_cache->get_layer_kv(s.layer_idx, T, pos);
+    N = view.count;
     if (probes_enabled && !s.owns_kv) {
         auto borrowed = buffer("borrowed_k_probe", size_t(K) * N * D);
-        dense_repeat(cache_k.at(source)->bf(), borrowed, N, K, K, D, capacity, stream);
+        cache_gather(view.k, borrowed, N, K, K, D, view.first, view.slots, view.ring, stream);
         probe(tag + "rope_k", borrowed, {1, K, N, D});
     }
     auto keys = buffer("keys", size_t(Q) * N * D), values = buffer("values", size_t(Q) * N * D);
-    dense_repeat(cache_k.at(source)->bf(), keys, N, Q, K, D, capacity, stream);
-    dense_repeat(cache_v.at(source)->bf(), values, N, Q, K, D, capacity, stream);
+    cache_gather(view.k, keys, N, Q, K, D, view.first, view.slots, view.ring, stream);
+    cache_gather(view.v, values, N, Q, K, D, view.first, view.slots, view.ring, stream);
     auto scores = buffer("scores", size_t(Q) * T * N), probs = buffer("probs", size_t(Q) * T * N);
     mm(qp, keys, scores, Q, T, N, D, true);
-    dense_mask(scores, Q, T, N, pos, s.sliding_window.value_or(0), stream);
+    if (view.ring) {
+        cache_ring_mask(scores, view.positions, Q, T, N, pos, view.first, *s.sliding_window, stream);
+    } else {
+        dense_mask(scores, Q, T, N, pos - view.first, s.sliding_window.value_or(0), stream);
+    }
     using namespace infini::ops;
     Handle handle;
     handle.set_stream(stream);
@@ -190,6 +205,7 @@ gemma4_bf16 *StrictDecoder::forward(const int64_t *ids, int T, int pos, bool all
     if (T <= 0 || pos < 0 || pos != position || pos + T > capacity) {
         throw std::runtime_error("invalid forward position or cache capacity");
     }
+    kv_cache->begin_step(T, pos);
     int H = config.hidden_size, P = config.hidden_size_per_layer_input, L = config.num_hidden_layers, V = config.vocab_size;
     auto x = buffer("hidden", size_t(T) * H);
     embedding_scaled_bf16(weights.get("model.language_model.embed_tokens.weight"), ids, x, T, V, H, stream);
@@ -223,6 +239,7 @@ gemma4_bf16 *StrictDecoder::forward(const int64_t *ids, int T, int pos, bool all
         softcap_bf16(logits, logits, size_t(rows) * V, *config.final_logit_softcapping, stream);
     }
     probe("text_s16.logits_after_softcap", logits, {1, rows, V});
+    kv_cache->finish_step(pos + T);
     position = pos + T;
     return logits;
 }

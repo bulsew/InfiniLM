@@ -1,4 +1,5 @@
 #pragma once
+#include "gemma4_kv_cache.hpp"
 #include "gemma4_weights.hpp"
 #include <infini/ops.h>
 namespace gemma4 {
@@ -11,15 +12,20 @@ public:
     Gemma4Config config;
     Gemma4Weights weights;
     gemma4Stream_t stream{};
+    bool owns_stream = true;
     int capacity = 512, position = 0;
     bool probes_enabled = false;
-    std::map<std::string, std::shared_ptr<DeviceBuffer>> work, cache_k, cache_v, cosines, sines;
+    std::map<std::string, std::shared_ptr<DeviceBuffer>> work, cosines, sines;
+    std::unique_ptr<Gemma4KVCache> kv_cache;
+    bool linear_reference = false;
     std::map<std::string, TensorView> probes;
     std::map<std::string, std::shared_ptr<DeviceBuffer>> probe_owners;
-    explicit StrictDecoder(Gemma4Config, int);
+    explicit StrictDecoder(Gemma4Config, int, gemma4Stream_t borrowed_stream = nullptr);
     ~StrictDecoder();
     gemma4_bf16 *buffer(const std::string &, size_t);
     void reset_cache(int);
+    void reset_cursor_only();
+    void set_linear_reference(bool);
     void prepare_rope();
     void probe(const std::string &, gemma4_bf16 *, std::vector<int64_t>);
     void linear(const gemma4_bf16 *, const gemma4_bf16 *, gemma4_bf16 *, int, int, int);

@@ -119,7 +119,8 @@ rule("maca.kernel")
               files = {sourcefile, path.join(path.directory(sourcefile), "gemma4_maca_compat.h"),
                        path.join(path.directory(sourcefile), "gemma4_probe.h"),
                        path.join(path.directory(sourcefile), "gemma4_common_kernels.h"),
-                       path.join(path.directory(sourcefile), "gemma4_dense_kernels.h")},
+                       path.join(path.directory(sourcefile), "gemma4_dense_kernels.h"),
+                       path.join(path.directory(sourcefile), "gemma4_cache_kernels.h")},
               values = {gemma4_gpu_compiler, flags},
               changed = target:is_rebuilt()})
     end)

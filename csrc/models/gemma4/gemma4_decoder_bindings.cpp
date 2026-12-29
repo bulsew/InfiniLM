@@ -30,7 +30,10 @@ void bind_gemma4_decoder(py::module_ &m) {
         .def("generate", &gemma4::Gemma4ForCausalLM::generate, py::arg("ids"), py::arg("max_new_tokens") = 16, py::arg("eos_token_ids") = std::vector<int64_t>{}, py::call_guard<py::gil_scoped_release>())
         .def("probe_views", [](gemma4::Gemma4ForCausalLM &m) {py::dict d;for(auto&[n,t]:m.decoder->probes){d[py::str(n)]=py::make_tuple(reinterpret_cast<uintptr_t>(t.data),t.shape);
 }return d; })
-        .def("cache_pointer_audit", [](gemma4::Gemma4ForCausalLM &m) {py::list rows;for(auto&s:m.decoder->config.layer_specs){auto key=std::to_string(s.kv_source_layer_idx);py::dict r;r["layer"]=s.layer_idx;r["source"]=s.kv_source_layer_idx;r["owns_kv"]=s.owns_kv;r["k_ptr"]=reinterpret_cast<uintptr_t>(m.decoder->cache_k.at(key)->data);r["v_ptr"]=reinterpret_cast<uintptr_t>(m.decoder->cache_v.at(key)->data);rows.append(r);}return rows; })
+        .def("cache_audit", [](gemma4::Gemma4ForCausalLM &m) { return py::module_::import("json").attr("loads")(m.decoder->kv_cache->audit().dump()); })
+        .def("reset_cursor_only", [](gemma4::Gemma4ForCausalLM &m) { m.decoder->reset_cursor_only(); })
+        .def("set_linear_reference", [](gemma4::Gemma4ForCausalLM &m, bool yes) { m.decoder->set_linear_reference(yes); })
+        .def("cache_pointer_audit", [](gemma4::Gemma4ForCausalLM &m) {py::list rows;auto audit=m.decoder->kv_cache->audit();for(auto&r:audit["layers"]){py::dict d;d["layer"]=r["layer_idx"].get<int>();d["source"]=r["source"].get<int>();d["owns_kv"]=r["owns_kv"].get<bool>();d["k_ptr"]=r["k_ptr"].get<uintptr_t>();d["v_ptr"]=r["v_ptr"].get<uintptr_t>();rows.append(d);}return rows; })
         .def("decode_copy_audit", [](gemma4::Gemma4ForCausalLM &m) {py::dict d;d["d2h_bytes"]=m.hot_d2h_bytes;d["d2h_calls"]=m.hot_d2h_calls;return d; })
         .def("attention_test", [](gemma4::Gemma4ForCausalLM &m, int layer, uintptr_t x, int T) {auto&s=m.decoder->config.layer_specs.at(layer);return reinterpret_cast<uintptr_t>(m.decoder->attention(s,reinterpret_cast<gemma4_bf16*>(x),T,0)); });
 }

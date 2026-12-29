@@ -82,7 +82,7 @@ std::vector<int64_t> Gemma4ForCausalLM::generate(const std::vector<int64_t> &ids
     if (max_new < 0 || ids.size() + max_new > size_t(decoder->capacity)) {
         throw std::runtime_error("generation exceeds linear cache capacity");
     }
-    decoder->position = 0;
+    decoder->reset_cursor_only();
     decoder->probes_enabled = false;
     hot_d2h_bytes = hot_d2h_calls = 0;
     std::vector<int64_t> result;
