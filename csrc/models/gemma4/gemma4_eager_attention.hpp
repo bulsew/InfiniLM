@@ -3,11 +3,14 @@
 namespace gemma4 {
 constexpr int kQueryChunkSize = 512;
 class Gemma4EagerAttention {
+    std::shared_ptr<MemoryPool> memory_pool_;
     std::shared_ptr<DeviceBuffer> scores_;
     void *blas_ = nullptr;
     size_t peak_bytes_ = 0;
 public:
-    Gemma4EagerAttention();
+    explicit Gemma4EagerAttention(std::shared_ptr<MemoryPool> = nullptr);
+    void release_workspace();
+    void reserve_workspace(size_t, gemma4Stream_t);
     ~Gemma4EagerAttention();
     Gemma4EagerAttention(const Gemma4EagerAttention &) = delete;
     Gemma4EagerAttention &operator=(const Gemma4EagerAttention &) = delete;

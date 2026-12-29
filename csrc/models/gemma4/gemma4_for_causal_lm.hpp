@@ -10,6 +10,8 @@ public:
     explicit Gemma4ForCausalLM(const std::string &, int = 512);
     Gemma4ForCausalLM(infinilm::runtime::Runtime &, std::shared_ptr<infinilm::config::ModelConfig>, const infinilm::engine::distributed::RankInfo &, infinilm::backends::AttentionBackend, const infinilm::layers::moe::EPConfig &);
     void reset_cache(int);
+    void trim_memory() override;
+    nlohmann::json memory_pool_stats() const override;
     void reset_cache(const infinilm::cache::CacheConfig *, infinilm::global_state::ForwardContext &, infinilm::backends::AttentionBackend, const infinilm::engine::distributed::RankInfo &) override;
     Output forward(const Input &, infinilm::global_state::ForwardContext &) const override;
     void process_weights_after_loading(infinilm::runtime::Runtime &, bool) override;

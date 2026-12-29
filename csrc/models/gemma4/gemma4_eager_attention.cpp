@@ -12,13 +12,22 @@ void blas_check(mcblasStatus_t status, const char *ctx) {
     }
 }
 } // namespace
-Gemma4EagerAttention::Gemma4EagerAttention() {
+Gemma4EagerAttention::Gemma4EagerAttention(std::shared_ptr<MemoryPool> allocator) : memory_pool_(allocator ? allocator : make_memory_pool()) {
     mcblasHandle_t h{};
     blas_check(mcblasCreate(&h), "create");
     blas_ = h;
 }
 Gemma4EagerAttention::~Gemma4EagerAttention() {
     if (blas_) { mcblasDestroy(static_cast<mcblasHandle_t>(blas_)); }
+}
+void Gemma4EagerAttention::release_workspace() { scores_.reset(); }
+void Gemma4EagerAttention::reserve_workspace(size_t bytes, gemma4Stream_t stream) {
+    if(!scores_||scores_->bytes<bytes) {
+        runtime_check(gemma4StreamSynchronize(stream), "resize attention workspace");
+        scores_.reset();
+        scores_=std::make_shared<DeviceBuffer>(bytes,memory_pool_);
+        peak_bytes_=std::max(peak_bytes_,bytes);
+    }
 }
 void Gemma4EagerAttention::run(const gemma4_bf16 *q, const gemma4_bf16 *k, const gemma4_bf16 *v,
                              gemma4_bf16 *out, int T, int S, int Q, int K, int D,
@@ -37,12 +46,7 @@ void Gemma4EagerAttention::run(const gemma4_bf16 *q, const gemma4_bf16 *k, const
     if (image_groups) { throw std::runtime_error("image group attention is not implemented"); }
     const int bq = unchunked ? T : std::min(kQueryChunkSize, T), G = Q / K;
     const size_t bytes = size_t(Q) * bq * S * sizeof(float);
-    if (!scores_ || scores_->bytes < bytes) {
-        runtime_check(gemma4StreamSynchronize(stream), "resize attention workspace");
-        scores_.reset();
-        scores_ = std::make_shared<DeviceBuffer>(bytes);
-        peak_bytes_ = std::max(peak_bytes_, bytes);
-    }
+    reserve_workspace(bytes, stream);
     auto handle = static_cast<mcblasHandle_t>(blas_);
     blas_check(mcblasSetStream(handle, stream), "set stream");
     blas_check(mcblasSetPointerMode(handle, MCBLAS_POINTER_MODE_HOST), "host scalars");
@@ -87,7 +91,7 @@ void Gemma4EagerAttention::run(const gemma4_bf16 *q, const gemma4_bf16 *k, const
     }
 }
 nlohmann::json Gemma4EagerAttention::audit() const {
-    return {{"workspace_bytes", scores_ ? scores_->bytes : 0}, {"peak_workspace_bytes", peak_bytes_},
+    return {{"workspace_ptr", scores_ ? reinterpret_cast<uintptr_t>(scores_->data) : 0}, {"workspace_bytes", scores_ ? scores_->bytes : 0}, {"peak_workspace_bytes", peak_bytes_},
             {"query_chunk_size", kQueryChunkSize}, {"zero_copy_gqa", true},
             {"kv_expansion_bytes", 0}, {"separate_probs_bytes", 0}, {"workspace_allocations", scores_ ? 1 : 0}};
 }

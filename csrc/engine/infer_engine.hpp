@@ -59,6 +59,8 @@ public:
     void compile();
 
     void reset_cache(const cache::CacheConfig *new_config);
+    void trim_memory();
+    std::vector<nlohmann::json> memory_pool_stats();
 
     std::vector<std::vector<infinilm::runtime::Tensor>> get_kv_cache();
     void copy_mamba_state(size_t src_row, size_t dst_row);

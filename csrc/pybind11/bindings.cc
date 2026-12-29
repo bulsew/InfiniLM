@@ -17,6 +17,7 @@ void bind_gemma4_common_kernels(py::module_ &m);
 void bind_gemma4_decoder(py::module_ &m);
 void bind_gemma4_cache(py::module_ &m);
 void bind_gemma4_attention(py::module_ &m);
+void bind_gemma4_memory(py::module_ &m);
 #endif
 
 void bind_gemma4_config(py::module_ &m);
@@ -29,6 +30,7 @@ PYBIND11_MODULE(_infinilm, m) {
     bind_gemma4_decoder(m);
     bind_gemma4_cache(m);
     bind_gemma4_attention(m);
+    bind_gemma4_memory(m);
 #endif
     m.doc() = "InfiniLM Python bindings";
 

@@ -12,7 +12,7 @@ size_t kv_bytes(int slots, int heads, int dim) {
     return size_t(slots) * heads * dim * 2;
 }
 } // namespace
-Gemma4KVCache::Gemma4KVCache(const Gemma4Config &c, int cap, gemma4Stream_t st, bool reference) : config(c), max_cache_len(cap), linear_reference(reference), stream(st), layers(c.num_hidden_layers) {
+Gemma4KVCache::Gemma4KVCache(const Gemma4Config &c, int cap, gemma4Stream_t st, bool reference, std::shared_ptr<MemoryPool> allocator) : config(c), memory_pool(allocator ? allocator : make_memory_pool()), max_cache_len(cap), linear_reference(reference), stream(st), layers(c.num_hidden_layers) {
     if (cap <= 0 || cap > c.max_position_embeddings) {
         throw std::runtime_error("invalid max_cache_len");
     }
@@ -23,7 +23,7 @@ Gemma4KVCache::Gemma4KVCache(const Gemma4Config &c, int cap, gemma4Stream_t st, 
         }
     }
     if (pos_count) {
-        position_arena = std::make_shared<DeviceBuffer>(pos_count * sizeof(int32_t));
+        position_arena = std::make_shared<DeviceBuffer>(pos_count * sizeof(int32_t), memory_pool);
         ++allocation_count;
     }
     size_t offset = 0;
@@ -34,8 +34,8 @@ Gemma4KVCache::Gemma4KVCache(const Gemma4Config &c, int cap, gemma4Stream_t st, 
         }
         l.slots = s.is_sliding && !reference ? *s.sliding_window : cap;
         size_t bytes = kv_bytes(l.slots, s.num_kv_heads, s.head_dim);
-        l.k = std::make_shared<DeviceBuffer>(bytes);
-        l.v = std::make_shared<DeviceBuffer>(bytes);
+        l.k = std::make_shared<DeviceBuffer>(bytes, memory_pool);
+        l.v = std::make_shared<DeviceBuffer>(bytes, memory_pool);
         allocation_count += 2;
         if (s.is_sliding) {
             l.positions = reinterpret_cast<int32_t *>(position_arena->data) + offset;
@@ -44,7 +44,23 @@ Gemma4KVCache::Gemma4KVCache(const Gemma4Config &c, int cap, gemma4Stream_t st, 
     }
     reset_cursor_only();
 }
-Gemma4KVCache::~Gemma4KVCache() { gemma4StreamSynchronize(stream); }
+Gemma4KVCache::~Gemma4KVCache() { if(!layers.empty()) {gemma4StreamSynchronize(stream);} }
+void Gemma4KVCache::release_storage() {
+    prefill_transient_kv_.clear();
+    layers.clear();
+    position_arena.reset();
+    current_seq_len_=0;
+}
+void Gemma4KVCache::reserve_prefill_storage(int T) {
+    if(T<1||T>max_cache_len) {throw std::runtime_error("invalid prefill reservation");}
+    for(auto &s:config.layer_specs) {
+        if(!s.owns_kv||!s.is_sliding||linear_reference||T<=*s.sliding_window) {continue;}
+        auto &l=prefill_transient_kv_[s.layer_idx];
+        size_t bytes=kv_bytes(T,s.num_kv_heads,s.head_dim);
+        l.slots=T;
+        if(!l.k) {l.k=std::make_shared<DeviceBuffer>(bytes,memory_pool);l.v=std::make_shared<DeviceBuffer>(bytes,memory_pool);}
+    }
+}
 void Gemma4KVCache::begin_step(int T, int pos) {
     if (T <= 0 || pos != current_seq_len_ || pos < 0 || T > max_cache_len - pos) {
         throw std::runtime_error("KV step position/capacity mismatch");
@@ -67,8 +83,8 @@ void Gemma4KVCache::write(int index, const gemma4_bf16 *k, const gemma4_bf16 *v,
         LayerKV temporary;
         temporary.slots = T;
         auto bytes = kv_bytes(T, s.num_kv_heads, s.head_dim);
-        temporary.k = std::make_shared<DeviceBuffer>(bytes);
-        temporary.v = std::make_shared<DeviceBuffer>(bytes);
+        temporary.k = std::make_shared<DeviceBuffer>(bytes, memory_pool);
+        temporary.v = std::make_shared<DeviceBuffer>(bytes, memory_pool);
         runtime_check(gemma4MemcpyAsync(temporary.k->data, k, bytes, gemma4MemcpyDeviceToDevice, stream), "transient K");
         runtime_check(gemma4MemcpyAsync(temporary.v->data, v, bytes, gemma4MemcpyDeviceToDevice, stream), "transient V");
         temporary.updated_until = pos + T;

@@ -1,15 +1,20 @@
 #pragma once
 #include "gemma4_config.hpp"
+#include "runtime/reusable_memory_pool.hpp"
 #include "kernels/gemma4_maca_compat.h"
 #include <map>
 #include <memory>
 #include <vector>
 namespace gemma4 {
 void runtime_check(gemma4Error_t, const char *);
+using MemoryPool = infinilm::runtime::ReusableMemoryPool;
+std::shared_ptr<MemoryPool> make_memory_pool();
+nlohmann::json pool_stats_json(const MemoryPool::Stats &);
 struct DeviceBuffer {
     void *data = nullptr;
     size_t bytes = 0;
-    explicit DeviceBuffer(size_t);
+    std::shared_ptr<MemoryPool> pool;
+    explicit DeviceBuffer(size_t, std::shared_ptr<MemoryPool> = nullptr);
     ~DeviceBuffer();
     DeviceBuffer(const DeviceBuffer &) = delete;
     DeviceBuffer &operator=(const DeviceBuffer &) = delete;

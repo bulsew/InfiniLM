@@ -4,6 +4,14 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 namespace py = pybind11;
+namespace {
+template<class F> nlohmann::json memory_snapshot(gemma4::StrictDecoder &d,F f) {
+    py::gil_scoped_release release;
+    std::lock_guard<std::recursive_mutex> lock(d.execution_mutex);
+    return f();
+}
+}
+void bind_gemma4_model_memory(py::class_<gemma4::Gemma4ForCausalLM,std::shared_ptr<gemma4::Gemma4ForCausalLM>> &);
 void bind_gemma4_decoder(py::module_ &m) {
     m.def("gemma4_factory_registered", [] { return infinilm::models::get_causal_lm_model_map().count("gemma4") == 1; });
     m.def("gemma4_factory_smoke", [](const std::string &path) {
@@ -17,7 +25,8 @@ void bind_gemma4_decoder(py::module_ &m) {
         }
         return model->state_dict_keys().size();
     });
-    py::class_<gemma4::Gemma4ForCausalLM, std::shared_ptr<gemma4::Gemma4ForCausalLM>>(m, "Gemma4ForCausalLM")
+    auto model_class=py::class_<gemma4::Gemma4ForCausalLM, std::shared_ptr<gemma4::Gemma4ForCausalLM>>(m, "Gemma4ForCausalLM");
+    model_class
         .def(py::init<const std::string &, int>(), py::arg("config_path"), py::arg("max_seq_len") = 512)
         .def("expected_weights", [](gemma4::Gemma4ForCausalLM &m) { return m.decoder->weights.expected; })
         .def("allocate_weight_on_device", [](gemma4::Gemma4ForCausalLM &m, std::string n, std::vector<int64_t> s) { m.decoder->weights.allocate_weight_on_device(n, s); })
@@ -30,12 +39,13 @@ void bind_gemma4_decoder(py::module_ &m) {
         .def("generate", &gemma4::Gemma4ForCausalLM::generate, py::arg("ids"), py::arg("max_new_tokens") = 16, py::arg("eos_token_ids") = std::vector<int64_t>{}, py::call_guard<py::gil_scoped_release>())
         .def("probe_views", [](gemma4::Gemma4ForCausalLM &m) {py::dict d;for(auto&[n,t]:m.decoder->probes){d[py::str(n)]=py::make_tuple(reinterpret_cast<uintptr_t>(t.data),t.shape);
 }return d; })
-        .def("attention_workspace_audit", [](gemma4::Gemma4ForCausalLM &m) { return py::module_::import("json").attr("loads")(m.decoder->eager_attention->audit().dump()); })
-        .def("cache_audit", [](gemma4::Gemma4ForCausalLM &m) { return py::module_::import("json").attr("loads")(m.decoder->kv_cache->audit().dump()); })
+        .def("attention_workspace_audit", [](gemma4::Gemma4ForCausalLM &m) { return py::module_::import("json").attr("loads")(memory_snapshot(*m.decoder,[&]{return m.decoder->eager_attention->audit();}).dump()); })
+        .def("cache_audit", [](gemma4::Gemma4ForCausalLM &m) { return py::module_::import("json").attr("loads")(memory_snapshot(*m.decoder,[&]{return m.decoder->kv_cache?m.decoder->kv_cache->audit():nlohmann::json{{"active",false},{"max_cache_len",0}};}).dump()); })
         .def("reset_cursor_only", [](gemma4::Gemma4ForCausalLM &m) { m.decoder->reset_cursor_only(); })
         .def("set_linear_reference", [](gemma4::Gemma4ForCausalLM &m, bool yes) { m.decoder->set_linear_reference(yes); })
-        .def("cache_pointer_audit", [](gemma4::Gemma4ForCausalLM &m) {py::list rows;auto audit=m.decoder->kv_cache->audit();for(auto&r:audit["layers"]){py::dict d;d["layer"]=r["layer_idx"].get<int>();d["source"]=r["source"].get<int>();d["owns_kv"]=r["owns_kv"].get<bool>();d["k_ptr"]=r["k_ptr"].get<uintptr_t>();d["v_ptr"]=r["v_ptr"].get<uintptr_t>();rows.append(d);}return rows; })
+        .def("cache_pointer_audit", [](gemma4::Gemma4ForCausalLM &m) {py::list rows;auto audit=memory_snapshot(*m.decoder,[&]{return m.decoder->kv_cache?m.decoder->kv_cache->audit():nlohmann::json{{"layers",nlohmann::json::array()}};});for(auto&r:audit["layers"]){py::dict d;d["layer"]=r["layer_idx"].get<int>();d["source"]=r["source"].get<int>();d["owns_kv"]=r["owns_kv"].get<bool>();d["k_ptr"]=r["k_ptr"].get<uintptr_t>();d["v_ptr"]=r["v_ptr"].get<uintptr_t>();rows.append(d);}return rows; })
         .def("decode_copy_audit", [](gemma4::Gemma4ForCausalLM &m) {py::dict d;d["d2h_bytes"]=m.hot_d2h_bytes;d["d2h_calls"]=m.hot_d2h_calls;return d; })
         .def("attention_test", [](gemma4::Gemma4ForCausalLM &m, int layer, uintptr_t x, int T) {auto&s=m.decoder->config.layer_specs.at(layer);return reinterpret_cast<uintptr_t>(m.decoder->attention(s,reinterpret_cast<gemma4_bf16*>(x),T,0)); });
+    bind_gemma4_model_memory(model_class);
 }
 #endif

@@ -40,6 +40,8 @@ class RankWorker {
         COMMIT_W4,
         RUN,
         RESET_CACHE,
+        TRIM_MODEL_MEMORY,
+        READ_MODEL_MEMORY,
         COPY_MAMBA_STATE,
         COMPILE,
         STOP
@@ -155,6 +157,8 @@ public:
     // Reset the internal cache with a new configuration
     void reset_cache(const cache::CacheConfig *new_config, std::uint64_t nsa_pool_epoch = 0);
     std::uint64_t get_nsa_pool_epoch();
+    void memory_command(bool trim);
+    nlohmann::json memory_result();
 
     std::vector<infinilm::runtime::Tensor> get_kv_cache();
 
@@ -235,6 +239,7 @@ private:
 
     // Output (protected by mutex)
     Output output_;
+    nlohmann::json memory_result_;
 
     // Thread sync
     std::thread thread_;

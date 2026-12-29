@@ -140,6 +140,9 @@ inline void bind_infer_engine(py::module &m) {
                 py::gil_scoped_release release;
                 return self.forward(frozen_input); }, "Run inference on all ranks with arbitrary arguments")
         .def("reset_cache", [](InferEngine &self, std::shared_ptr<cache::CacheConfig> cfg) { self.reset_cache(cfg ? cfg.get() : nullptr); }, py::arg("cache_config") = py::none(), py::call_guard<py::gil_scoped_release>())
+        .def("reset_cache", [](InferEngine &self, int cap) {if(cap<=0){throw std::invalid_argument("cache capacity must be positive");}cache::StaticKVCacheConfig cfg(1,cap);self.reset_cache(&cfg);}, py::arg("new_cap"), py::call_guard<py::gil_scoped_release>())
+        .def("trim_memory", &InferEngine::trim_memory, py::call_guard<py::gil_scoped_release>())
+        .def("memory_pool_stats", [](InferEngine &self) {std::vector<nlohmann::json> rows;{py::gil_scoped_release release;rows=self.memory_pool_stats();}return py::module_::import("json").attr("loads")(nlohmann::json(rows).dump());})
         .def("get_kv_cache", &InferEngine::get_kv_cache, py::call_guard<py::gil_scoped_release>(), "Get per-rank kv cache list")
         .def("copy_mamba_state", &InferEngine::copy_mamba_state, py::call_guard<py::gil_scoped_release>(), "Copy one mamba state pool row to another on every rank")
         .def("get_nsa_pool_epoch", [](InferEngine &self) {

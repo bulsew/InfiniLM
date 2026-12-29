@@ -1,5 +1,7 @@
 #ifdef GEMMA4_WITH_METAX
 #include "gemma4_for_causal_lm.hpp"
+#include "cache/kv_cache.hpp"
+#include <limits>
 #include "cache/base_cache.hpp"
 #include "global_state/forward_context.hpp"
 #include "kernels/gemma4_dense_kernels.h"
@@ -45,7 +47,17 @@ Gemma4ForCausalLM::Gemma4ForCausalLM(infinilm::runtime::Runtime &rt, std::shared
     }
 }
 void Gemma4ForCausalLM::reset_cache(int n) { decoder->reset_cache(n); }
-void Gemma4ForCausalLM::reset_cache(const infinilm::cache::CacheConfig *, infinilm::global_state::ForwardContext &, infinilm::backends::AttentionBackend, const infinilm::engine::distributed::RankInfo &) { reset_cache(512); }
+void Gemma4ForCausalLM::trim_memory() {decoder->trim_memory();}
+nlohmann::json Gemma4ForCausalLM::memory_pool_stats() const {return pool_stats_json(decoder->memory_pool->stats());}
+void Gemma4ForCausalLM::reset_cache(const infinilm::cache::CacheConfig *cache, infinilm::global_state::ForwardContext &, infinilm::backends::AttentionBackend, const infinilm::engine::distributed::RankInfo &) {
+    auto cfg=dynamic_cast<const infinilm::cache::StaticKVCacheConfig *>(cache);
+    if(cache&&!cfg) {throw std::runtime_error("[Gemma4Memory] native decoder requires static cache configuration");}
+    if(cfg&&cfg->max_batch_size()!=1) {throw std::runtime_error("[Gemma4Memory] native decoder requires batch size one");}
+    size_t cap=cfg?cfg->max_cache_len():size_t(decoder->capacity);
+    if(cap==std::numeric_limits<infinilm::runtime::Size>::max()) {cap=decoder->capacity;}
+    if(cap>size_t(std::numeric_limits<int>::max())) {throw std::runtime_error("[Gemma4Memory] capacity exceeds integer range");}
+    reset_cache(int(cap));
+}
 void Gemma4ForCausalLM::process_weights_after_loading(infinilm::runtime::Runtime &rt, bool) {
     rt.syncStream();
     for (auto &[n, e] : decoder->weights.entries) {
@@ -69,6 +81,7 @@ infinilm::InfinilmModel::Output Gemma4ForCausalLM::forward(const Input &input, i
     return {infinilm::runtime::Tensor::from_blob(out, {rows, size_t(decoder->config.vocab_size)}, infinilm::runtime::DataType::kBFloat16, rt.device(), decoder), {}};
 }
 uintptr_t Gemma4ForCausalLM::forward_logits_at_last_token(const std::vector<int64_t> &ids, bool all) {
+    std::lock_guard<std::recursive_mutex> lock(decoder->execution_mutex);
     if (ids.empty() || std::any_of(ids.begin(), ids.end(), [&](auto id) { return id < 0 || id >= decoder->config.vocab_size || (decoder->config.hidden_size_per_layer_input && id >= decoder->config.vocab_size_per_layer_input); })) {
         throw std::runtime_error("token index out of embedding range");
     }
@@ -79,6 +92,7 @@ uintptr_t Gemma4ForCausalLM::forward_logits_at_last_token(const std::vector<int6
     return reinterpret_cast<uintptr_t>(logits);
 }
 std::vector<int64_t> Gemma4ForCausalLM::generate(const std::vector<int64_t> &ids, int max_new, const std::vector<int64_t> &eos) {
+    std::lock_guard<std::recursive_mutex> lock(decoder->execution_mutex);
     if (max_new < 0 || ids.size() + max_new > size_t(decoder->capacity)) {
         throw std::runtime_error("generation exceeds linear cache capacity");
     }

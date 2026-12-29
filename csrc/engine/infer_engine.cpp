@@ -603,6 +603,20 @@ std::unique_ptr<cache::CacheConfig> InferEngine::get_cache_config() const {
 //------------------------------------------------------
 // reset_cache (overloaded with CacheConfig)
 //------------------------------------------------------
+void InferEngine::trim_memory() {
+    std::lock_guard<std::mutex> lock(submission_mutex_);
+    if(weight_state_==WeightState::Failed) {throw std::logic_error("cannot trim failed engine");}
+    for(auto &w:workers_) {w->memory_command(true);}
+    for(auto &w:workers_) {w->wait();}
+}
+std::vector<nlohmann::json> InferEngine::memory_pool_stats() {
+    std::lock_guard<std::mutex> lock(submission_mutex_);
+    if(weight_state_==WeightState::Failed) {throw std::logic_error("cannot inspect failed engine");}
+    for(auto &w:workers_) {w->memory_command(false);}
+    std::vector<nlohmann::json> result;
+    for(auto &w:workers_) {w->wait();result.push_back(w->memory_result());}
+    return result;
+}
 void InferEngine::reset_cache(const cache::CacheConfig *new_config) {
     std::lock_guard<std::mutex> submission_lock(submission_mutex_);
     if (new_config == nullptr) {

@@ -3,6 +3,8 @@
 #include "gemma4_eager_attention.hpp"
 #include "gemma4_weights.hpp"
 #include <infini/ops.h>
+#include <functional>
+#include <mutex>
 namespace gemma4 {
 struct TensorView {
     gemma4_bf16 *data;
@@ -12,6 +14,9 @@ class StrictDecoder {
 public:
     Gemma4Config config;
     Gemma4Weights weights;
+    std::shared_ptr<MemoryPool> memory_pool;
+    mutable std::recursive_mutex execution_mutex;
+    nlohmann::json last_reset_report;
     gemma4Stream_t stream{};
     bool owns_stream = true;
     int capacity = 512, position = 0;
@@ -26,6 +31,10 @@ public:
     ~StrictDecoder();
     gemma4_bf16 *buffer(const std::string &, size_t);
     void reset_cache(int);
+    void reset_cache_with_observer(int, const std::function<void(const nlohmann::json &)> &);
+    void release_dynamic_storage();
+    void trim_memory(bool release_dynamic = false);
+    void materialize_memory_plan();
     void reset_cursor_only();
     void set_linear_reference(bool);
     void prepare_rope();

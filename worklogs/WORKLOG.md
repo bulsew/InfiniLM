@@ -14,6 +14,7 @@
 | Step 3.2 | 已完成 | 4a1cb02 |
 | Step 4.1 | 已完成 | 682cf17 |
 | Step 4.2 | 已完成 | f55025f |
+| Step 4.3 | 已完成 | 待回填源码提交 |
 
 ---
 
@@ -2618,3 +2619,271 @@ PyTorch 是现有定制张量计算框架；Transformers 是提供官方模型�
 
 - **已就绪的输出物**：独立 `Gemma4EagerAttention`、模型共享工作区及只读审计、直接 Ring/全局/瞬态 KV 注意力路径、512 分块及完整物化参考、8 边界模型生成证据和统一验收入口。
 - **下一步计划**：等待 Step 4.3 的具体任务后，先加载恢复脚本并核对本步提交和工作区；不预先推断其实现范围。视觉分组指针只预留，尚未实现非空指针的视觉注意力行为。
+
+---
+
+# **工作日志：Step 4.3 — 显存池 Trim 与跨容量四步原子重置、双组 26 轮实机压测**
+
+## **1. 基本信息**
+
+| 字段 | 内容 |
+| ---- | -------------------------------------- |
+| 所属阶段 | Phase 4（对应里程碑 M11 & M14.1） |
+| 执行状态 | 已完成，6 项门禁全部 PASS |
+| 运行环境 | x86_64 / MetaX C550，板上 65536 MiB、SDK 可见 65120 MiB、Wavefront=64 / MACA 3.10.2.6 / mxcc 1.0.0，-x maca / Python 3.12.11 / PyTorch 2.10.0+metax3.10.2.6 / Transformers 5.24.1 / ABI=1 |
+| 前置依赖 | Step 4.2（确认已满足，源码 f55025f，目录回填 fd992f6） |
+
+SDK 是设备运行库及编译工具组成的软件开发套件；mxcc 是其中的编译器。PyTorch 是保留的定制张量框架，Transformers 提供官方模型实现。ABI 是 C++ 标准库二进制接口选项。BF16 是 16 位浮点格式。Wavefront 是设备线程执行组；MiB 为 1048576 字节，GiB 为 1073741824 字节。
+
+## **2. 这一步干了什么（目标与结果摘要）**
+
+- 显存池是保存已释放设备块供后续同尺寸申请复用的分配器。新增 `infinilm::runtime::ReusableMemoryPool`，DeviceBuffer 是封装一块设备显存及其所有权的 C++ 类型，所有模型拥有的动态 DeviceBuffer 入池，静态权重继续直接分配。
+- `trimMemory()` 加锁逐块调用实际设备释放接口；统计记录使用中、空闲、峰值、驱动申请/释放次数和本次回收耗时。
+- 同容量保留 KV 和注意力工作区；跨容量按 Release→Sync→Trim→Precheck+Allocate 执行。重置和前向受同一互斥锁保护；容量预检查失败后缓存为空，可重新初始化较小容量。
+- 真实 E2B 和物理 31B 占位各连续完成 26 轮。Token 是词表整数编号；真实生成与 HF eager 短对话参考全部一致。eager 是官方逐算子注意力实现。31B 没有下载真实权重，本步没有声称其完整模型推理通过。
+- 不做本步，旧重置先创建新 KV 再覆盖旧对象，且各动态缓冲直接独立申请；无法保障极限余量下的释放顺序、空闲回收、4096 容量前置拦截或同容量零驱动分配。
+
+## **3. 具体怎么干的（按执行顺序逐项记录）**
+
+### **3.1 真实分配路径检查与环境复核**
+
+- **目的**：确认已有分配器契约以及 Gemma 动态与静态显存的实际归属。
+- **执行命令**：本步所有远端项目命令都先加载恢复脚本。
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  git status --short
+  git log -3 --oneline
+  cat AGENTS.md
+  grep -R -n 'ReusableMemoryPool\|trimMemory\|MemoryPool' csrc/runtime
+  cat third_party/InfiniCore/submodules/InfiniRT/include/infini/rt/reusable_memory_pool.h
+  cat csrc/models/gemma4/gemma4_weights.cpp
+  cat csrc/models/gemma4/gemma4_kv_cache.cpp
+  cat csrc/models/gemma4/gemma4_eager_attention.hpp
+  cat csrc/models/gemma4/gemma4_strict_decoder.hpp
+  mx-smi
+  python3 - <<'PY'
+  import platform,sys,torch,transformers
+  print('ENV',platform.machine(),sys.version.split()[0],torch.__version__,transformers.__version__,int(torch._C._GLIBCXX_USE_CXX11_ABI))
+  PY
+  mxcc --version | head -4
+  ```
+
+- **涉及文件与改动说明**：InfiniRT 是提供设备运行时接口的底层库。宿主 `Runtime` 原来持有外部 `infini::rt::ReusableMemoryPool`，其 `trim()` 保留图捕获固定块，且不提供本任务十项统计。Gemma 原 `DeviceBuffer` 则直接 `gemma4Malloc/gemma4Free`，没有使用该池。图捕获固定块是执行图仍引用、不能提前回收的内存。为保留既有图生命周期契约并隔离静态参数，新建 LM 自有动态池，保留外部池原实现和子模块版本。
+- **关键参数与决策依据**：开始 HEAD=`fd992f6`，主仓干净；显存 `860/65536 MiB`。本步再次执行版本查询，输出 `ENV x86_64 3.12.11 2.10.0+metax3.10.2.6 5.24.1 1`，编译器 `mxcc version 1.0.0 (a4e493749b)`。没有替换 PyTorch。
+
+### **3.2 池、双路径重置与宿主透传**
+
+- **目的**：把逻辑释放与物理释放分开，在清空旧容量后再决定是否允许新分配。KV 是注意力保存的 Key/Value 数据；RoPE 是缓存的位置旋转系数；Prefill 是初始序列前向，Decode 是后续逐 Token 前向。
+- **执行命令**：源码通过 SSH 文件传输上传后，实际执行以下构建；脚本内部显式 ABI=1，并以 `--no-build-isolation --no-deps` 安装。
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  bash scripts/gemma4/build_infinilm.sh
+  g++ -shared -fPIC -std=c++17 -D_GLIBCXX_USE_CXX11_ABI=1 -I"$MACA_PATH/include" tests/gemma4/metax_cache_copy_guard.cpp -ldl -o build/gemma4-step4.3/libcache_copy_guard.so
+  ```
+
+- **涉及文件与改动说明**：
+  - 新池用互斥锁保护同尺寸空闲桶及指针账目，`deallocate` 只入空闲链表；`trimMemory` 逐块真实释放并清空空闲计数。析构也释放持有的块。字节计数按本池请求尺寸累计，驱动次数仅统计本池的实际 SDK 回调，静态权重及 SDK 私有资源不混入池账目；物理占用另外查询。调用者须先保证执行流不再使用待回收块；模型的所有使用和回收均在所属流和执行锁内排序。
+  - `DeviceBuffer` 增加可选池；`Gemma4Weights` 创建静态权重时不传池。KV、位置表、超窗瞬态、注意力分数、激活、RoPE 和探针快照均传同一个模型池。
+  - 同容量只重置游标、位置表并释放超窗/探针临时所有权，保留 KV 和分数指针，不触发驱动 malloc/free。当前文本路径没有独立的多模态缓存，未伪造其验证。
+  - 跨容量先清空所有动态所有权；KV 的显式 `release_storage` 不在这一步物理释放。随后同步流，再 Trim；用设备查询函数 `mcMemGetInfo` 返回的实际可用字节和显存计划结构 `MemoryPlan` 比较，安全余量为 64 MiB；通过后才创建 KV 与 RoPE。分配异常会清理并再次 Trim。显存不足抛出 `[Gemma4Memory]`，不先调用驱动申请以触发 OOM。OOM 是设备显存不足错误。
+  - `InferEngine` 是宿主推理调度类，`RankWorker` 是设备对应的工作线程类；引擎串行提交，在设备所属工作线程执行模型 Trim/统计。Pybind11 是 C++ 到 Python 的绑定库，公开整数容量和 CacheConfig 两种重置，CacheConfig 是保存最大缓存长度等属性的配置对象；同时公开 Trim 与统计接口；等待工作线程时释放 Python 解释器锁 GIL。缓存已释放时审计返回 inactive。
+- **关键参数与决策依据**：计划按真实 LayerSpec 计算，保留 Step 4.1 的瞬态锚点生命周期以及 Step 4.2 的 512 Query 分数区。31B 的 2048 容量实际分项如下，安全余量不是真实分配的填充块。
+
+| 分项 | 含义 | 实际计划字节 | MiB |
+| --- | --- | --- | --- |
+| kv_bytes | KV 与设备位置表 | 1006837760 | 960.195312 |
+| rope_bytes | 各层类型的 cos/sin | 6291456 | 6.000000 |
+| attention_bytes | 单份512-Query分数区 | 134217728 | 128.000000 |
+| prefill_transient_bytes | 超窗完整KV锚点 | 1677721600 | 1600.000000 |
+| activation_bytes | 按容量取最大形状的工作缓冲 | 727203848 | 693.515633 |
+| safety_bytes | 仅用于预检查的余量 | 67108864 | 64.000000 |
+| required_bytes | 含余量的需求总和 | 3619381256 | 3451.710945 |
+
+### **3.3 物理回收、完整短对话和双组 26 轮测试**
+
+- **目的**：同时验证驱动物理回收、真实文本生成、极限余量和预检查拒绝；以稳定遥测区分 SDK 字节计数与管理工具显示延迟。拷贝监视动态库通过环境变量 `LD_PRELOAD` 在进程启动时加载，用于记录实际驱动调用。
+- **执行命令**：
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  env LD_PRELOAD="$PWD/build/gemma4-step4.3/libcache_copy_guard.so" python3 -u tests/gemma4/test_step4_3_31b_vram_stress26.py --part pool
+  env LD_PRELOAD="$PWD/build/gemma4-step4.3/libcache_copy_guard.so" python3 -u tests/gemma4/test_step4_3_31b_vram_stress26.py --part placeholder
+  env LD_PRELOAD="$PWD/build/gemma4-step4.3/libcache_copy_guard.so" python3 -u tests/gemma4/test_step4_3_31b_vram_stress26.py --part real
+  bash scripts/gemma4/validate_step4_3.sh > build/gemma4-step4.3/validation.log 2>&1
+  env LD_PRELOAD="$PWD/build/gemma4-step4.3/libcache_copy_guard.so" python3 -u tests/gemma4/test_step4_3_31b_vram_stress26.py --part real > build/gemma4-step4.3/real-final.log 2>&1
+  python3 build/gemma4-step4.3/recheck_all.py > build/gemma4-step4.3/recheck.log 2>&1
+  ```
+
+- **涉及文件与改动说明**：
+  - 4 个线程执行 4000 次真实设备块复用操作；预热后分配并释放 32/64/128 MiB 各两块，总计 448 MiB，再验证同尺寸复用和 Trim。
+  - 随机种子为 20260443，CPU 线程数为 8，关闭 TF32，贪婪生成不采样。两个模型各预热 512、2048、16 容量，随后连续 26 轮，每轮一次跨容量和一次同容量重置。每次 Trim 后在新分配之前采样，再对预留的 KV、激活、瞬态进行设备触页，审计峰值和指针。
+  - 压力测试三部分在独立进程执行，避免 HF 参考进程的缓存影响极限占位余量。每次物理观测保持当前内存状态，至少采样 1.1 秒，直到 SDK 与 mx-smi 稳定；静态回落还须同时匹配两者的基线，最多等待 8 秒。所有样本保留。此等待不计入池 Trim 的函数耗时。
+  - E2B 真实加载 540 个文本权重，常驻 9257138758 B，静态权重不入动态池。最初使用单词短参考，最终补充完整 10 Token 对话模板并单独复跑全部 E2B 26 轮，再重建聚合报告；实现源码和已通过的历史检查没有变化。
+  - 最终短提示 ID=`[2, 105, 2364, 107, 9259, 106, 107, 105, 4368, 107]`；HF eager BF16 参考生成=`[9259, 236888, 2088, 740]`。每轮、预热以及压测后均运行真实贪婪生成，`max_new_tokens=4`，总长度不超过最小容量 16；全部一致。
+  - 31B 真实权重**未下载**。官方配置在 meta 设备（只保存形状、不分配权重存储）构造，统计唯一参数 31273086512 个，BF16 为 62546173024 B；实机分配并触页这一等量静态块。实测未加额外保留时为 60562 MiB；另加 **434 MiB 明确标注的静态保留块，不计作权重**，将基线压到 60996 MiB，保证给定极限余量。
+  - 占位基线的 SDK 可用量为 3639685120 B（3471.074219 MiB，3.389721 GiB），而 mx-smi 板上余量为 4540 MiB。两种口径存在实际差异，未推断其内部实现原因；前置判断始终采用 SDK 较小值。
+- **关键参数与决策依据**：所有同容量耗时用 C++ 墙钟测量且包含流完成同步；同容量也用独立拷贝监视库验证真实驱动申请/释放都为 0。Trim 耗时包含池遍历和真实驱动释放，不包含前一阶段同步、后续重建和遥测等待。两组 26 轮全部保留，没有剔除离群值。
+
+### **3.4 累计日志、暂存审计和 GitHub 推送**
+
+- **目的**：只提交源码和单文件累计工作记录，并核对远端。
+- **执行命令**：
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  python3 build/gemma4-step4.3/append_worklog.py
+  git diff --check
+  git check-ignore scripts/gemma4/validate_step4_3.sh worklogs/WORKLOG.md || true
+  git add csrc/engine/infer_engine.cpp csrc/engine/infer_engine.hpp csrc/engine/rank_worker.cpp csrc/engine/rank_worker.hpp csrc/models/gemma4/gemma4_decoder_bindings.cpp csrc/models/gemma4/gemma4_eager_attention.cpp csrc/models/gemma4/gemma4_eager_attention.hpp csrc/models/gemma4/gemma4_for_causal_lm.cpp csrc/models/gemma4/gemma4_for_causal_lm.hpp csrc/models/gemma4/gemma4_kv_cache.cpp csrc/models/gemma4/gemma4_kv_cache.hpp csrc/models/gemma4/gemma4_memory.cpp csrc/models/gemma4/gemma4_memory_bindings.cpp csrc/models/gemma4/gemma4_memory_plan.cpp csrc/models/gemma4/gemma4_memory_plan.hpp csrc/models/gemma4/gemma4_strict_decoder.cpp csrc/models/gemma4/gemma4_strict_decoder.hpp csrc/models/gemma4/gemma4_weights.cpp csrc/models/gemma4/gemma4_weights.hpp csrc/models/gemma4/kernels/gemma4_maca_compat.h csrc/models/infinilm_model.hpp csrc/pybind11/bindings.cc csrc/pybind11/engine/engine.hpp csrc/runtime/reusable_memory_pool.cc csrc/runtime/reusable_memory_pool.hpp scripts/gemma4/validate_step4_3.sh tests/gemma4/test_step4_3_31b_vram_stress26.py tests/gemma4/test_step4_3_engine_memory.py worklogs/WORKLOG.md
+  git diff --cached --name-only
+  git commit -m "feat(gemma4): add reusable memory pool and atomic cache capacity reset"
+  git push origin feat/gemma4-metax
+  git add worklogs/WORKLOG.md
+  git commit -m "docs(worklog): record Step 4.3 source commit"
+  git push origin feat/gemma4-metax
+  git status --short
+  git submodule foreach --recursive 'test -z "$(git status --porcelain)"'
+  git rev-parse HEAD
+  git ls-remote origin refs/heads/feat/gemma4-metax
+  ```
+
+- **涉及文件与改动说明**：只追加 `worklogs/WORKLOG.md` 并更新顶部目录；没有独立步骤日志。`.gitignore` 已放行 `scripts/gemma4/*.sh` 和 `worklogs/*.md`，新入口赋可执行权限。
+- **关键参数与决策依据**：目标 `origin feat/gemma4-metax`；源码提交回填目录，交付回复列出目录回填提交和远端相等证明。暂存区排除 build、artifacts、动态库、权重与临时诊断数据；提交后主仓及递归子模块复核为空。
+
+## **4. 文件变更清单**
+
+| 文件路径 | 操作类型（新建/修改/删除） | 作用说明 |
+| --- | --- | --- |
+| `csrc/engine/infer_engine.cpp` | 修改 | 按提交锁调度内存命令并等待所有工作线程完成。 |
+| `csrc/engine/infer_engine.hpp` | 修改 | 声明宿主 Trim 和每个 rank 的模型池统计。 |
+| `csrc/engine/rank_worker.cpp` | 修改 | 在设备所属工作线程执行模型 Trim/统计，并处理完成通知和异常。 |
+| `csrc/engine/rank_worker.hpp` | 修改 | 增加内存命令类型、结果及入队接口。 |
+| `csrc/models/gemma4/gemma4_decoder_bindings.cpp` | 修改 | 接入新方法，审计加锁，已释放缓存返回 inactive 而非空指针解引用。 |
+| `csrc/models/gemma4/gemma4_eager_attention.cpp` | 修改 | 分数工作区入池，暴露指针审计；注意力数学保持原实现。 |
+| `csrc/models/gemma4/gemma4_eager_attention.hpp` | 修改 | 池所有权、reserve_workspace/release_workspace 声明。 |
+| `csrc/models/gemma4/gemma4_for_causal_lm.cpp` | 修改 | 透传接口，读取 StaticKVCacheConfig 的真实容量；生成和前向与重置互斥。 |
+| `csrc/models/gemma4/gemma4_for_causal_lm.hpp` | 修改 | 模型 Trim/统计接口及宿主基类覆写声明。 |
+| `csrc/models/gemma4/gemma4_kv_cache.cpp` | 修改 | KV、位置表和超窗瞬态入池；Release 阶段只退还池，不先释放物理块。 |
+| `csrc/models/gemma4/gemma4_kv_cache.hpp` | 修改 | 共享池参数、显式存储释放与 Prefill 预留接口。 |
+| `csrc/models/gemma4/gemma4_memory.cpp` | 新建 | 同容量快路径、Release/Sync/Trim/Precheck+Allocate、失败清理及实机缓冲预留。 |
+| `csrc/models/gemma4/gemma4_memory_bindings.cpp` | 新建 | 池、统计、Trim 观测回调、计时和明确标注的静态占位测试辅助。 |
+| `csrc/models/gemma4/gemma4_memory_plan.cpp` | 新建 | 按 LayerSpec 计算 KV、位置表、RoPE、分块分数、激活和超窗锚点峰值。 |
+| `csrc/models/gemma4/gemma4_memory_plan.hpp` | 新建 | 精确显存分项及工作缓冲计划结构。 |
+| `csrc/models/gemma4/gemma4_strict_decoder.cpp` | 修改 | 激活、RoPE、探针全部入池；前向和模式修改串行；析构同步、清理、Trim。 |
+| `csrc/models/gemma4/gemma4_strict_decoder.hpp` | 修改 | 模型池、执行互斥锁、重置报告和清理/预留方法。 |
+| `csrc/models/gemma4/gemma4_weights.cpp` | 修改 | 绑定实际设备分配/释放回调及 stats JSON；保持权重独立常驻。 |
+| `csrc/models/gemma4/gemma4_weights.hpp` | 修改 | DeviceBuffer 增加可选共享池；静态权重默认不入池。 |
+| `csrc/models/gemma4/kernels/gemma4_maca_compat.h` | 修改 | 补充设备显存查询 API 映射。 |
+| `csrc/models/infinilm_model.hpp` | 修改 | 增加默认 Trim/统计虚接口供宿主调度。 |
+| `csrc/pybind11/bindings.cc` | 修改 | 注册内存池和测试辅助绑定。 |
+| `csrc/pybind11/engine/engine.hpp` | 修改 | 宿主暴露整数容量重置、Trim、统计，等待工作线程时释放 GIL。 |
+| `csrc/runtime/reusable_memory_pool.cc` | 新建 | allocate/deallocate、真实驱动 Trim、析构回收与加锁统计。 |
+| `csrc/runtime/reusable_memory_pool.hpp` | 新建 | 新类、互斥锁、同尺寸空闲桶及十项统计结构。 |
+| `scripts/gemma4/validate_step4_3.sh` | 新建 | 统一构建、实测、全部历史回归、静态检查和显存门禁。 |
+| `tests/gemma4/test_step4_3_31b_vram_stress26.py` | 新建 | 真实驱动回收、4 线程复用、双组 26 轮、完整短对话生成和前置拒绝。 |
+| `tests/gemma4/test_step4_3_engine_memory.py` | 新建 | 真实 InferEngine→RankWorker→Gemma4 的容量/Trim/统计路由测试。 |
+| `worklogs/WORKLOG.md` | 修改 | 单文件追加本步完整记录并更新目录。 |
+
+## **5. 验收测试与定量门禁核对**
+
+- **验证命令**：
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  bash scripts/gemma4/validate_step4_3.sh > build/gemma4-step4.3/validation.log 2>&1
+  env LD_PRELOAD="$PWD/build/gemma4-step4.3/libcache_copy_guard.so" python3 -u tests/gemma4/test_step4_3_31b_vram_stress26.py --part real > build/gemma4-step4.3/real-final.log 2>&1
+  python3 build/gemma4-step4.3/recheck_all.py > build/gemma4-step4.3/recheck.log 2>&1
+  git submodule foreach --recursive 'test -z "$(git status --porcelain)"'
+  mx-smi
+  ```
+
+- **门禁核对表**：
+
+| 序号 | 验收项 | 目标标准 | 实测结果（附关键原始输出） | 结论 |
+| -- | --- | ---- | ------------- | ----------- |
+| 1 | 池精确回收 | 空闲非零→0；SDK/SMI 恢复偏差<=2 MiB | 469762048 B 入空闲，Trim 后 blocks/bytes=0；mx-smi 874→1322→874 MiB；SDK free 前后相差 0 B | PASS |
+| 2 | E2B 连续压测和生成 | 26/26；同容量最大<0.3 ms、驱动 malloc/free=0；缩容 Trim<5 ms；Token 全同 | 26/26；最大 0.118863 ms；26 次驱动申请/释放增量均 0；缩容 Trim 最大 0.649401 ms；完整短对话每轮及结束生成均匹配 | PASS |
+| 3 | 31B 物理占位和拒绝 | 26/26，峰值<=65260 MiB；缩容回收3000–3950 MiB、Trim<5 ms；4096 前置拒绝 | 26/26，峰值 64386 MiB；缩容 3387.710945 MiB，Trim 最大 2.196747 ms；4096 拒绝后 in_use/cached=0，可恢复 16 | PASS |
+| 4 | 静态与发射检查 | 禁止标识 0；受检发射100% | `model_name_matches=0,cpu_matches=0,launch_sites=25,checked_launch_sites=25` | PASS |
+| 5 | 历史及纯净状态 | 全部旧入口 PASS；20/20；8/8；子模块干净 | 1.1、1.2、2.1、2.2、3.1、3.2、4.1、4.2 全部 PASS；20/20、8/8；宿主路由实测 PASS；递归子模块干净，主仓提交后干净 | PASS |
+| 6 | 进程退出后显存 | 860 MiB，偏差<=2 MiB | `baseline_mib=860,after_exit_mib=860,delta_mib=0`；`STEP_4_3_ALL_6_GATES_PASS` | PASS |
+
+池回收后的十项统计原值：
+
+```json
+{
+  "cached_free_blocks": 0,
+  "cached_free_bytes": 0,
+  "driver_alloc_count": 36,
+  "driver_free_count": 36,
+  "in_use_blocks": 0,
+  "in_use_bytes": 0,
+  "last_trim_freed_bytes": 469762048,
+  "last_trim_ms": 0.166963,
+  "peak_in_use_bytes": 469762048,
+  "trim_count": 3
+}
+```
+
+| 对象 | 轮数 | 静态基线 MiB | 最大峰值 MiB | 同容量中位 ms | 同容量最大 ms | 2048→16 Trim 最大 ms | 2048→16 回收 MiB |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 真实 E2B | 26 | 10294 | 10734 | 0.090379000 | 0.118863 | 0.649401 | 473.983604–473.983604 |
+| 31B 物理占位 | 26 | 60996 | 64386 | 0.102636500 | 0.160226 | 2.196747 | 3387.710945–3387.710945 |
+
+26 轮曲线摘要如下；每次 Trim 后 E2B 均回到 10294 MiB，占位组均回到 60996 MiB，允许偏差按每次实际观测核对，不以峰值替代静态基线。表中 Trim 是从上一容量退下的完整池回收，首轮由 16 切至 512。
+
+| 轮次 | 新容量 | E2B 峰值 MiB | E2B 同容量 ms | E2B Trim ms | 占位峰值 MiB | 占位同容量 ms | 占位 Trim ms | 占位回收 MiB |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | 512 | 10394 | 0.091182 | 0.086691 | 62048 | 0.088517 | 0.888321 | 801.492188 |
+| 2 | 2048 | 10734 | 0.104902 | 0.445922 | 64386 | 0.116176 | 1.385309 | 1047.449226 |
+| 3 | 16 | 10294 | 0.070390 | 0.641920 | 61798 | 0.088100 | 2.143045 | 3387.710945 |
+| 4 | 512 | 10394 | 0.100559 | 0.278121 | 62048 | 0.096511 | 1.023760 | 807.437630 |
+| 5 | 2048 | 10734 | 0.104562 | 0.453913 | 64386 | 0.120695 | 1.467712 | 1047.449226 |
+| 6 | 16 | 10294 | 0.088347 | 0.634783 | 61798 | 0.092873 | 2.105562 | 3387.710945 |
+| 7 | 512 | 10394 | 0.088741 | 0.278356 | 62048 | 0.104596 | 1.067287 | 807.437630 |
+| 8 | 2048 | 10734 | 0.093128 | 0.455877 | 64386 | 0.114392 | 1.358529 | 1047.449226 |
+| 9 | 16 | 10294 | 0.086497 | 0.624455 | 61798 | 0.081109 | 2.151230 | 3387.710945 |
+| 10 | 512 | 10394 | 0.065298 | 0.280376 | 62048 | 0.091526 | 1.024866 | 807.437630 |
+| 11 | 2048 | 10734 | 0.093987 | 0.439681 | 64386 | 0.119596 | 1.357660 | 1047.449226 |
+| 12 | 16 | 10294 | 0.090511 | 0.649401 | 61798 | 0.090747 | 2.167761 | 3387.710945 |
+| 13 | 512 | 10394 | 0.088944 | 0.284363 | 62048 | 0.090134 | 1.008659 | 807.437630 |
+| 14 | 2048 | 10734 | 0.112067 | 0.448713 | 64386 | 0.126819 | 1.382663 | 1047.449226 |
+| 15 | 16 | 10294 | 0.098312 | 0.640481 | 61798 | 0.087518 | 2.196747 | 3387.710945 |
+| 16 | 512 | 10394 | 0.085905 | 0.317708 | 62048 | 0.092698 | 1.040825 | 807.437630 |
+| 17 | 2048 | 10734 | 0.103897 | 0.433447 | 64386 | 0.128740 | 1.367345 | 1047.449226 |
+| 18 | 16 | 10294 | 0.087340 | 0.631894 | 61798 | 0.105971 | 2.181247 | 3387.710945 |
+| 19 | 512 | 10394 | 0.088422 | 0.272997 | 62048 | 0.090872 | 1.041778 | 807.437630 |
+| 20 | 2048 | 10734 | 0.118863 | 0.449469 | 64386 | 0.129464 | 1.371318 | 1047.449226 |
+| 21 | 16 | 10294 | 0.075843 | 0.633957 | 61798 | 0.115466 | 2.173818 | 3387.710945 |
+| 22 | 512 | 10394 | 0.090247 | 0.310235 | 62048 | 0.104155 | 1.361775 | 807.437630 |
+| 23 | 2048 | 10734 | 0.104134 | 0.440752 | 64386 | 0.158639 | 1.362633 | 1047.449226 |
+| 24 | 16 | 10294 | 0.088040 | 0.636172 | 61798 | 0.094788 | 2.140424 | 3387.710945 |
+| 25 | 512 | 10394 | 0.087233 | 0.281545 | 62048 | 0.101118 | 1.027168 | 807.437630 |
+| 26 | 2048 | 10734 | 0.103928 | 0.443577 | 64386 | 0.160226 | 1.361612 | 1047.449226 |
+
+4096 拦截原始异常：
+
+```text
+[Gemma4Memory] physical precheck rejected capacity=4096 required_bytes=6332063752 free_bytes=3639685120; old dynamic storage released, stream drained, pool trimmed
+```
+
+拒绝后的池：`in_use_blocks=0,in_use_bytes=0,cached_free_blocks=0,cached_free_bytes=0`；驱动申请计数未增加，随后实际初始化 16 并清理成功。
+
+证据目录为 `build/gemma4-step4.3/`：`acceptance.json`、`pool.json`、`e2b.json`、`placeholder.json`、`engine.json`、`stress.log`、`real-final.log`、`recheck.log`、全部历史入口日志及 `after-smi.log`。HPCC/Mars SDK 不存在，相关编译和实机验证**未执行**；31B 真实权重完整推理**未执行**，占位只验证物理内存生命周期，不生成该模型的推理结果。
+
+## **6. 遇到的问题与解决记录**
+
+- **报错现象**：初次池测试 SDK 可用字节完全恢复，但立即采样 `mx-smi` 为 `862→1322→874 MiB`，前后差 12 MiB，未通过 2 MiB 门禁；同尺寸预热后立即取样仍出现该差异。
+- **直接原因**：比较中使用了尚未稳定的管理工具采样。SDK 申请/释放量已精确相抵；保持同一内存状态后稳定采样得到 `874→1322→874`，两种查询均恢复。没有把显示差异记作已修复的驱动缺陷。
+- **处理方法**：保留原失败数据 `pool-attempt1.log`、`pool-attempt2.*`、`pool-attempt3.*`；增加预热、至少 1.1 秒稳定观测和 SDK/SMI 双重匹配，未放宽 2 MiB 阈值。Trim 自身仍按 C++ 实际函数耗时统计。
+
+- **报错现象**：给定静态估值约60996 MiB，与官方 BF16 唯一参数等量占位实测 60562 MiB 存在差异。
+- **直接原因**：本机按官方结构得到的参数字节量与给定静态估值不是同一个数值；实际 SDK free 与板上余量也存在不同统计口径，内部原因未验证。
+- **处理方法**：保留完整等参数静态块，单独记录额外 434 MiB 保留块以施加给定压力，明确不把它计为权重；用实际较小的 SDK 可用字节进行预检查，26 轮零 OOM，没有伪造真实权重已下载或已推理。
+
+## **7. 下一步衔接**
+
+- **已就绪的输出物**：线程安全动态池与完整统计、四阶段跨容量重置、同容量快路径、物理前置检查、宿主和 Python 透传、真实 E2B 与极限占位的 26 轮证据、统一验收入口。
+- **下一步计划**：收到后续 Step 的具体要求后，先加载恢复脚本并核对本步提交。真实 31B 权重下载后的完整模型推理和内存峰值，需要另外实测；本步不以占位结果替代它。

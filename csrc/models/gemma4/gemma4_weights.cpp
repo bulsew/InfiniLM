@@ -7,14 +7,35 @@ void runtime_check(gemma4Error_t e, const char *where) {
         throw std::runtime_error(std::string("[Gemma4 Runtime] ") + where + ": " + gemma4GetErrorString(e));
     }
 }
-DeviceBuffer::DeviceBuffer(size_t n) : bytes(n) {
+std::shared_ptr<MemoryPool> make_memory_pool() {
+    int device=0;
+    runtime_check(gemma4GetDevice(&device), "pool device");
+    return std::make_shared<MemoryPool>([device](size_t n) {
+        runtime_check(mcSetDevice(device), "pool allocation device");
+        void *p=nullptr;
+        auto e=gemma4Malloc(&p,n);
+        if(e) {throw std::runtime_error(std::string("[Gemma4Memory] driver allocate bytes=")+std::to_string(n)+": "+gemma4GetErrorString(e));}
+        return p;
+    }, [device](void *p) {
+        runtime_check(mcSetDevice(device), "pool free device");
+        runtime_check(gemma4Free(p), "pool driver free");
+    });
+}
+nlohmann::json pool_stats_json(const MemoryPool::Stats &s) {
+    return {{"in_use_blocks",s.in_use_blocks},{"in_use_bytes",s.in_use_bytes},
+      {"cached_free_blocks",s.cached_free_blocks},{"cached_free_bytes",s.cached_free_bytes},
+      {"peak_in_use_bytes",s.peak_in_use_bytes},{"driver_alloc_count",s.driver_alloc_count},
+      {"driver_free_count",s.driver_free_count},{"trim_count",s.trim_count},
+      {"last_trim_freed_bytes",s.last_trim_freed_bytes},{"last_trim_ms",s.last_trim_ms}};
+}
+DeviceBuffer::DeviceBuffer(size_t n, std::shared_ptr<MemoryPool> allocator) : bytes(n), pool(std::move(allocator)) {
     if (n) {
-        runtime_check(gemma4Malloc(&data, n), "allocate");
+        if(pool) {data=pool->allocate(n);} else {runtime_check(gemma4Malloc(&data, n), "allocate");}
     }
 }
 DeviceBuffer::~DeviceBuffer() {
     if (data) {
-        gemma4Free(data);
+        if(pool) {pool->deallocate(data);} else {gemma4Free(data);}
     }
 }
 Gemma4Weights::Gemma4Weights(const Gemma4Config &c) {

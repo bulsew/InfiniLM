@@ -8,7 +8,7 @@ namespace gemma4 {
 namespace {
 infini::ops::Tensor tensor(const gemma4_bf16 *p, std::vector<int64_t> s) { return infini::ops::Tensor{const_cast<gemma4_bf16 *>(p), s, infini::ops::DataType::kBFloat16, {infini::ops::Device::Type::kMetax, 0}}; }
 } // namespace
-StrictDecoder::StrictDecoder(Gemma4Config c, int cap, gemma4Stream_t borrowed_stream) : config(std::move(c)), weights(config) {
+StrictDecoder::StrictDecoder(Gemma4Config c, int cap, gemma4Stream_t borrowed_stream) : config(std::move(c)), weights(config), memory_pool(make_memory_pool()) {
     if (config.enable_moe_block || config.attention_bias || config.hidden_activation != "gelu_pytorch_tanh") {
         throw std::runtime_error("strict dense decoder requires bias-free dense tanh-GELU configuration");
     }
@@ -18,13 +18,14 @@ StrictDecoder::StrictDecoder(Gemma4Config c, int cap, gemma4Stream_t borrowed_st
     } else {
         runtime_check(gemma4StreamCreate(&stream), "create decoder stream");
     }
-    eager_attention = std::make_unique<Gemma4EagerAttention>();
+    eager_attention = std::make_unique<Gemma4EagerAttention>(memory_pool);
     reset_cache(cap);
 }
 StrictDecoder::~StrictDecoder() {
     if (stream) {
         gemma4StreamSynchronize(stream);
-        kv_cache.reset();
+        release_dynamic_storage();
+        memory_pool->trimMemory();
         eager_attention.reset();
         if (owns_stream) {
             gemma4StreamDestroy(stream);
@@ -34,27 +35,19 @@ StrictDecoder::~StrictDecoder() {
 gemma4_bf16 *StrictDecoder::buffer(const std::string &n, size_t count) {
     auto &b = work[n];
     if (!b || b->bytes < count * 2) {
-        b = std::make_shared<DeviceBuffer>(count * 2);
+        b = std::make_shared<DeviceBuffer>(count * 2, memory_pool);
     }
     return b->bf();
 }
-void StrictDecoder::reset_cache(int cap) {
-    if (cap <= 0 || cap > config.max_position_embeddings) {
-        throw std::runtime_error("invalid cache capacity");
-    }
-    runtime_check(gemma4StreamSynchronize(stream), "reset cache");
-    capacity = cap;
-    position = 0;
-    kv_cache = std::make_unique<Gemma4KVCache>(config, cap, stream, linear_reference);
-    probes.clear();
-    probe_owners.clear();
-    prepare_rope();
-}
+void StrictDecoder::reset_cache(int cap) { reset_cache_with_observer(cap, {}); }
 void StrictDecoder::reset_cursor_only() {
+    std::lock_guard<std::recursive_mutex> lock(execution_mutex);
+    if(!kv_cache) {throw std::runtime_error("[Gemma4Memory] cache is released; reset capacity before use");}
     kv_cache->reset_cursor_only();
     position = 0;
 }
 void StrictDecoder::set_linear_reference(bool yes) {
+    std::lock_guard<std::recursive_mutex> lock(execution_mutex);
     if (position) {
         throw std::runtime_error("change cache mode only before forward");
     }
@@ -78,7 +71,7 @@ void StrictDecoder::prepare_rope() {
                 v[size_t(pos) * s.head_dim + d] = f32_to_bf16(std::sin(angle));
             }
         }
-        auto cb = std::make_shared<DeviceBuffer>(c.size() * 2), sb = std::make_shared<DeviceBuffer>(v.size() * 2);
+        auto cb = std::make_shared<DeviceBuffer>(c.size() * 2, memory_pool), sb = std::make_shared<DeviceBuffer>(v.size() * 2, memory_pool);
         runtime_check(gemma4MemcpyAsync(cb->data, c.data(), cb->bytes, gemma4MemcpyHostToDevice, stream), "cos upload");
         runtime_check(gemma4MemcpyAsync(sb->data, v.data(), sb->bytes, gemma4MemcpyHostToDevice, stream), "sin upload");
         runtime_check(gemma4StreamSynchronize(stream), "rope upload complete");
@@ -94,7 +87,7 @@ void StrictDecoder::probe(const std::string &name, gemma4_bf16 *p, std::vector<i
     for (auto d : shape) {
         n *= d;
     }
-    auto b = std::make_shared<DeviceBuffer>(n * 2);
+    auto b = std::make_shared<DeviceBuffer>(n * 2, memory_pool);
     runtime_check(gemma4MemcpyAsync(b->data, p, n * 2, gemma4MemcpyDeviceToDevice, stream), "probe snapshot");
     probe_owners[name] = b;
     probes[name] = {b->bf(), shape};
@@ -211,6 +204,8 @@ gemma4_bf16 *StrictDecoder::layer(const LayerSpec &s, gemma4_bf16 *x, gemma4_bf1
     return x;
 }
 gemma4_bf16 *StrictDecoder::forward(const int64_t *ids, int T, int pos, bool all_logits) {
+    std::lock_guard<std::recursive_mutex> lock(execution_mutex);
+    if(!kv_cache) {throw std::runtime_error("[Gemma4Memory] cache is released; reset capacity before forward");}
     if (T <= 0 || pos < 0 || pos != position || pos + T > capacity) {
         throw std::runtime_error("invalid forward position or cache capacity");
     }

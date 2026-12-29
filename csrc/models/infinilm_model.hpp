@@ -84,6 +84,9 @@ public:
     virtual Output forward(const Input &input,
                            global_state::ForwardContext &forward_context) const
         = 0;
+    virtual void trim_memory() {}
+    virtual nlohmann::json memory_pool_stats() const { return nlohmann::json::object(); }
+
     virtual void reset_cache(const cache::CacheConfig *cache_config,
                              global_state::ForwardContext &forward_context,
                              backends::AttentionBackend attention_backend,

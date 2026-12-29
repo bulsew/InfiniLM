@@ -383,6 +383,17 @@ void RankWorker::wait() {
     }
 }
 
+void RankWorker::memory_command(bool trim) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if(should_exit_) {if(failure_){std::rethrow_exception(failure_);}throw std::runtime_error("worker stopped");}
+    if(nsa_pool_epoch_||model_config_->get<std::string>("model_type")!="gemma4") {throw std::invalid_argument("model memory administration currently requires gemma4");}
+    job_cmd_=trim?Command::TRIM_MODEL_MEMORY:Command::READ_MODEL_MEMORY;
+    has_job_=true;job_done_=false;cv_.notify_all();
+}
+nlohmann::json RankWorker::memory_result() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return memory_result_;
+}
 void RankWorker::reset_cache(const cache::CacheConfig *new_config, std::uint64_t nsa_pool_epoch) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (should_exit_) {
@@ -1108,6 +1119,16 @@ void RankWorker::thread_loop() {
                     fail("forward", error); // original error stays primary
                     break;
                 }
+            } else if(local_cmd==Command::TRIM_MODEL_MEMORY||local_cmd==Command::READ_MODEL_MEMORY) {
+                try {
+                    runtime_->assertOwnerThread();
+                    if(local_cmd==Command::TRIM_MODEL_MEMORY) {
+                        runtime_->syncStream();model_->trim_memory();runtime_->trimMemory();
+                    }
+                    auto result=model_->memory_pool_stats();
+                    {std::lock_guard<std::mutex> lock(mutex_);memory_result_=std::move(result);job_done_=true;}
+                    cv_.notify_all();
+                } catch(...) {fail("model memory administration",std::current_exception());break;}
             } else if (local_cmd == Command::RESET_CACHE) {
                 try {
                     if (model_config_->get<std::string>("model_type") == "kimi_k3") {

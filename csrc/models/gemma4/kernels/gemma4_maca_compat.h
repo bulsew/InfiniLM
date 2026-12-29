@@ -36,6 +36,7 @@ using gemma4DeviceProp_t = hcDeviceProp_t;
 #  define gemma4GetDeviceProperties hcGetDeviceProperties
 #  define gemma4StreamCreate hcStreamCreate
 #  define gemma4StreamDestroy hcStreamDestroy
+#  define gemma4MemGetInfo hcMemGetInfo
 #  define gemma4Malloc hcMalloc
 #  define gemma4Free hcFree
 #else
@@ -69,6 +70,7 @@ using gemma4DeviceProp_t = mcDeviceProp_t;
 #  define gemma4GetDeviceProperties mcGetDeviceProperties
 #  define gemma4StreamCreate mcStreamCreate
 #  define gemma4StreamDestroy mcStreamDestroy
+#  define gemma4MemGetInfo mcMemGetInfo
 #  define gemma4Malloc mcMalloc
 #  define gemma4Free mcFree
 #endif
