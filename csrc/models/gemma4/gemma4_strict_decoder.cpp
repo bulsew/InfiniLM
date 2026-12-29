@@ -18,12 +18,14 @@ StrictDecoder::StrictDecoder(Gemma4Config c, int cap, gemma4Stream_t borrowed_st
     } else {
         runtime_check(gemma4StreamCreate(&stream), "create decoder stream");
     }
+    eager_attention = std::make_unique<Gemma4EagerAttention>();
     reset_cache(cap);
 }
 StrictDecoder::~StrictDecoder() {
     if (stream) {
         gemma4StreamSynchronize(stream);
         kv_cache.reset();
+        eager_attention.reset();
         if (owns_stream) {
             gemma4StreamDestroy(stream);
         }
@@ -116,9 +118,11 @@ gemma4_bf16 *StrictDecoder::attention(const LayerSpec &s, gemma4_bf16 *x, int T,
     auto tag = "text_s16.layer_" + std::to_string(s.layer_idx) + ".";
     probe(tag + "q_norm", qn, {1, T, Q, D});
     dense_rope(qn, qr, cosines.at(s.layer_type)->bf(), sines.at(s.layer_type)->bf(), T, Q, D, pos, stream);
-    auto qp = buffer("qp", size_t(T) * Q * D);
-    dense_pack_q(qr, qp, T, Q, D, stream);
-    probe(tag + "rope_q", qp, {1, Q, T, D});
+    if (probes_enabled) {
+        auto qp = buffer("qp", size_t(T) * Q * D);
+        dense_pack_q(qr, qp, T, Q, D, stream);
+        probe(tag + "rope_q", qp, {1, Q, T, D});
+    }
     if (s.owns_kv) {
         auto k = buffer("k", size_t(T) * K * D), kn = buffer("kn", size_t(T) * K * D), kr = buffer("kr", size_t(T) * K * D), v = buffer("v", size_t(T) * K * D), vn = buffer("vn", size_t(T) * K * D);
         linear(x, weights.get(p + "k_proj.weight"), k, T, K * D, H);
@@ -133,9 +137,11 @@ gemma4_bf16 *StrictDecoder::attention(const LayerSpec &s, gemma4_bf16 *x, int T,
         probe(tag + "k_norm", kn, {1, T, K, D});
         probe(tag + "v_norm", vn, {1, T, K, D});
         dense_rope(kn, kr, cosines.at(s.layer_type)->bf(), sines.at(s.layer_type)->bf(), T, K, D, pos, stream);
-        auto kp = buffer("kp_probe", size_t(T) * K * D);
-        dense_pack_q(kr, kp, T, K, D, stream);
-        probe(tag + "rope_k", kp, {1, K, T, D});
+        if (probes_enabled) {
+            auto kp = buffer("kp_probe", size_t(T) * K * D);
+            dense_pack_q(kr, kp, T, K, D, stream);
+            probe(tag + "rope_k", kp, {1, K, T, D});
+        }
         kv_cache->write(s.layer_idx, kr, vn, T, pos);
     }
     const auto view = kv_cache->get_layer_kv(s.layer_idx, T, pos);
@@ -145,25 +151,28 @@ gemma4_bf16 *StrictDecoder::attention(const LayerSpec &s, gemma4_bf16 *x, int T,
         cache_gather(view.k, borrowed, N, K, K, D, view.first, view.slots, view.ring, stream);
         probe(tag + "rope_k", borrowed, {1, K, N, D});
     }
-    auto keys = buffer("keys", size_t(Q) * N * D), values = buffer("values", size_t(Q) * N * D);
-    cache_gather(view.k, keys, N, Q, K, D, view.first, view.slots, view.ring, stream);
-    cache_gather(view.v, values, N, Q, K, D, view.first, view.slots, view.ring, stream);
-    auto scores = buffer("scores", size_t(Q) * T * N), probs = buffer("probs", size_t(Q) * T * N);
-    mm(qp, keys, scores, Q, T, N, D, true);
-    if (view.ring) {
-        cache_ring_mask(scores, view.positions, Q, T, N, pos, view.first, *s.sliding_window, stream);
-    } else {
-        dense_mask(scores, Q, T, N, pos - view.first, s.sliding_window.value_or(0), stream);
+    auto joined = buffer("joined", size_t(Q) * T * D);
+    // Ring slots are consumed directly with their device absolute positions.
+    // Linear decode views use an offset, retaining token-major storage.
+    auto key = view.k + (view.ring ? 0 : size_t(view.first) * K * D);
+    auto value = view.v + (view.ring ? 0 : size_t(view.first) * K * D);
+    auto positions = view.positions;
+    if (linear_reference && s.is_sliding && T == 1) {
+        // Test-only full-history reference: materialize its visible N_kv-head
+        // window in the same physical slot order as the direct ring reader.
+        // This controls floating-point reduction order without expanding KV
+        // to query heads or altering the reference's retained linear history.
+        auto ref_k = buffer("linear_reference_read_k", size_t(N) * K * D);
+        auto ref_v = buffer("linear_reference_read_v", size_t(N) * K * D);
+        cache_write(key, ref_k, N, K, D, *s.sliding_window, view.first, true, stream);
+        cache_write(value, ref_v, N, K, D, *s.sliding_window, view.first, true, stream);
+        key = ref_k;
+        value = ref_v;
+        positions = kv_cache->layers.at(s.kv_source_layer_idx).positions;
     }
-    using namespace infini::ops;
-    Handle handle;
-    handle.set_stream(stream);
-    Config cfg;
-    cfg.set_implementation_index(0);
-    Softmax::Call(handle, cfg, tensor(scores, {Q, T, N}), int64_t(-1), std::optional<DataType>{}, tensor(probs, {Q, T, N}));
-    auto ctx = buffer("ctx", size_t(Q) * T * D), joined = buffer("joined", size_t(Q) * T * D);
-    mm(probs, values, ctx, Q, T, D, N);
-    dense_unpack(ctx, joined, T, Q, D, stream);
+    eager_attention->run(qr, key, value, joined, T, N, Q, K, D, pos,
+                         positions ? 0 : view.first, s.sliding_window.value_or(0),
+                         float(s.attn_scaling), stream, positions);
     probe(tag + "attn_out", joined, {1, T, Q, D});
     auto output = buffer("attn_projected", size_t(T) * H);
     linear(joined, weights.get(p + "o_proj.weight"), output, T, H, Q * D);

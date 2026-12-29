@@ -1,0 +1,65 @@
+#include "gemma4_attention_kernels.h"
+#include <cmath>
+namespace gemma4 {
+namespace {
+constexpr int B = 256;
+__device__ float masked(float x, int j, int abs_q, int kv_start, int W, const int32_t *positions) {
+    int abs_k = positions ? positions[j] : kv_start + j;
+    // Official eager BF16 attention rounds the QK result before FP32 softmax.
+    // Keep this numerical boundary without allocating a BF16 score matrix.
+    float score = bf16_to_f32(f32_to_bf16(x));
+    return abs_k >= 0 && abs_k <= abs_q && (!W || abs_q - abs_k < W) ? score : -INFINITY;
+}
+__global__ void mask_softmax_k(float *scores, int T, int S, int q_start, int kv_start, int W, const int32_t *positions) {
+    const int row = blockIdx.x, r = row % T, tid = threadIdx.x;
+    const int abs_q = q_start + r;
+    float *input = scores + size_t(row) * S;
+    __shared__ float scratch[B];
+    float maximum = -INFINITY;
+    for (int j = tid; j < S; j += B) {
+        maximum = fmaxf(maximum, masked(input[j], j, abs_q, kv_start, W, positions));
+    }
+    scratch[tid] = maximum;
+    __syncthreads();
+    for (int step = B / 2; step; step /= 2) {
+        if (tid < step) { scratch[tid] = fmaxf(scratch[tid], scratch[tid + step]); }
+        __syncthreads();
+    }
+    const float row_max = scratch[0];
+    float sum = 0.0f;
+    if (isfinite(row_max)) {
+        for (int j = tid; j < S; j += B) {
+            sum += expf(masked(input[j], j, abs_q, kv_start, W, positions) - row_max);
+        }
+    }
+    __syncthreads();
+    scratch[tid] = sum;
+    __syncthreads();
+    for (int step = B / 2; step; step /= 2) {
+        if (tid < step) { scratch[tid] += scratch[tid + step]; }
+        __syncthreads();
+    }
+    const float denominator = scratch[0];
+    auto output = reinterpret_cast<gemma4_bf16 *>(input);
+    // Compress in increasing tiles. Every thread first reads its float into
+    // a register, then the entire block crosses a barrier before any BF16
+    // store. Stores cover only already-read floats, never a future tile.
+    // A second barrier completes all stores before the next tile begins.
+    for (int base = 0; base < S; base += B) {
+        int j = base + tid;
+        float p = 0.0f;
+        if (j < S && isfinite(row_max) && denominator > 0.0f) {
+            p = expf(masked(input[j], j, abs_q, kv_start, W, positions) - row_max) / denominator;
+        }
+        __syncthreads();
+        if (j < S) { output[j] = f32_to_bf16(p); }
+        __syncthreads();
+    }
+}
+} // namespace
+void attention_mask_softmax(float *scores, int Q, int T, int S, int q_start, int kv_start, int W,
+                            const int32_t *positions, gemma4Stream_t stream) {
+    mask_softmax_k<<<Q * T, B, 0, stream>>>(scores, T, S, q_start, kv_start, W, positions);
+    GEMMA4_CHECK_KERNEL_LAUNCH(stream, "attention_mask_softmax");
+}
+} // namespace gemma4

@@ -91,7 +91,7 @@ rule("maca.kernel")
         target:add("defines", "GEMMA4_WITH_METAX")
         local sdk = gemma4_hpcc and "/opt/hpcc" or (os.getenv("MACA_PATH") or "/opt/maca")
         target:add("linkdirs", path.join(sdk, "lib"))
-        target:add("links", gemma4_hpcc and "hcruntime" or "mcruntime")
+        target:add("links", gemma4_hpcc and "hcruntime" or "mcruntime", "mcblas")
     end)
     on_build_file(function (target, sourcefile, opt)
         import("core.project.depend")
@@ -120,7 +120,8 @@ rule("maca.kernel")
                        path.join(path.directory(sourcefile), "gemma4_probe.h"),
                        path.join(path.directory(sourcefile), "gemma4_common_kernels.h"),
                        path.join(path.directory(sourcefile), "gemma4_dense_kernels.h"),
-                       path.join(path.directory(sourcefile), "gemma4_cache_kernels.h")},
+                       path.join(path.directory(sourcefile), "gemma4_cache_kernels.h"),
+                       path.join(path.directory(sourcefile), "gemma4_attention_kernels.h")},
               values = {gemma4_gpu_compiler, flags},
               changed = target:is_rebuilt()})
     end)

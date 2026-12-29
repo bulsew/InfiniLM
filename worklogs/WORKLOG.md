@@ -13,6 +13,7 @@
 | Step 3.1 | 已完成 | 5f3b9ef |
 | Step 3.2 | 已完成 | 4a1cb02 |
 | Step 4.1 | 已完成 | 682cf17 |
+| Step 4.2 | 已完成 | 待回填源码提交 |
 
 ---
 
@@ -2388,3 +2389,232 @@ HF eager抽样：
 
 - **已就绪的输出物**：独立双模KV模块、零独立存储的共享视图、设备绝对位置表、完整超窗Prefill瞬态保护、快速重置、只读精确账本及六门禁验收入口；Step 3.2的20题严格结果仍保持20/20。
 - **下一步计划**：Step 4.2的具体范围以用户后续指令为准；继续前复核窗口严格小于W、单层发布顺序、瞬态释放时机和共享源几何，不提前实施未给定步骤。
+
+---
+
+# **工作日志：Step 4.2 — 512 Query 分块注意力与零拷贝 GQA 分组 GEMM**
+
+## **1. 基本信息**
+
+| 字段 | 内容 |
+| ---- | -------------------------------------- |
+| 所属阶段 | Phase 4（对应里程碑 M11 & M14.1） |
+| 执行状态 | 已完成，6 项门禁全部 PASS |
+| 运行环境 | x86_64 / MetaX C550，板上 65536 MiB / SDK 可见 65120 MiB，Wavefront=64 / MACA 3.10.2.6 / Python 3.12.11 / mxcc 1.0.0，-x maca / PyTorch 2.10.0+metax3.10.2.6 / Transformers 5.24.1 / ABI=1 |
+| 前置依赖 | Step 4.1（确认已满足，源码 682cf17，目录回填 8c17f60） |
+
+PyTorch 是现有定制张量计算框架；Transformers 是提供官方模型实现的软件库；MACA 是设备运行库和编译工具组成的软件开发套件，mxcc 是其中的编译器。Wavefront 是设备线程执行组，本机为 64 个线程。FP32 是 32 位浮点格式，BF16 是 16 位浮点格式；MiB 为 1048576 字节，GiB 为 1073741824 字节。
+
+## **2. 这一步干了什么（目标与结果摘要）**
+
+- Query 是发起注意力查询的向量；新增 `Gemma4EagerAttention` 模块，沿 Query 维以 512 行复用同一份分数存储。每个完整模型仅持有一个该模块，全部解码层共用。
+- GQA 是多个 Query 头共享一组 Key/Value 头的注意力结构。分组 GEMM 是由 `mcblasGemmStridedBatchedEx` 执行的一批矩阵乘法；使用 `strideA=0` 重复读取同一 KV 头，没有将 K/V 扩展到 Query 头数。
+- 31B 两种 4096 长度的真实设备算子几何均分配 268435456 B 工作区，即 256.00 MiB；实际全矩阵物化对照分配 2147483648 B，即 2.00 GiB，压缩 8 倍。此处只验证该模型的算子几何，没有加载其完整权重推理。
+- 64 组分块/全矩阵物化对照逐比特一致；真实 E2B 的 8 个输入长度共生成 73 个 Token，全部与 HuggingFace eager 一致。Token 是模型词表中的整数编号，eager 是 Transformers 逐算子执行的注意力实现；历史验收入口全部通过，`prompts_20` 为 20/20。
+- 不做本步，4096 长度注意力仍需按完整 Query 长度分配分数和概率，并复制 GQA 的 K/V；无法通过本步 260 MiB 工作区门禁。该问题是空间使用超限，不是一个已经观察到的运行时异常。
+
+## **3. 具体怎么干的（按执行顺序逐项记录）**
+
+### **3.1 环境复核与原路径检查**
+
+- **目的**：确认起点、ABI 和显存基线，并定位原完整矩阵注意力实现。ABI 是 C++ 标准库二进制接口的构建选项，必须与定制 PyTorch 一致。
+- **执行命令**：以下及后续远端命令均先执行第一行恢复环境；源码文件通过 SFTP 上传，SFTP 是通过 SSH 传输文件的协议。
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  git status --short
+  git log -3 --oneline
+  cat AGENTS.md
+  cat csrc/models/gemma4/gemma4_strict_decoder.hpp
+  cat csrc/models/gemma4/gemma4_strict_decoder.cpp
+  cat csrc/models/gemma4/gemma4_kv_cache.hpp
+  cat csrc/models/gemma4/gemma4_kv_cache.cpp
+  cat xmake.lua
+  mx-smi
+  python3 - <<'PY'
+  import platform,sys,torch,transformers
+  print('arch',platform.machine(),'python',sys.version.split()[0],'torch',torch.__version__,'transformers',transformers.__version__,'ABI',int(torch._C._GLIBCXX_USE_CXX11_ABI))
+  PY
+  mxcc --version | head -4
+  ```
+
+- **涉及文件与改动说明**：原 `StrictDecoder::attention` 使用 `cache_gather` 将 K/V 展开到 Q 头，分配完整 `scores/probs`，调用 InfiniOps Softmax，再解包输出。本步替换该路径，不修改底层子模块。
+- **关键参数与决策依据**：原仓库无未提交改动，HEAD=`8c17f60`；显存 `860/65536 MiB`；历史探针复测 `total_vram_mib=65120,wavefront_size=64,max_threads_per_block=1024`；实测 `arch x86_64 python 3.12.11 torch 2.10.0+metax3.10.2.6 transformers 5.24.1 ABI 1`；`mxcc version 1.0.0 (a4e493749b)`。MACA 运行库版本由 `mx-smi` 输出确认为 3.10.2.6。
+
+### **3.2 独立注意力、原地 Softmax 与缓存接入**
+
+- **目的**：在固定工作区内保留绝对位置掩码，并取消 GQA 头展开。QK 是 Query 与 Key 转置的乘积，PV 是概率与 Value 的乘积；mcblas 是 MACA 提供的矩阵计算库。Prefill 是处理初始输入序列的前向计算，Decode 是随后每次处理一个新增 Token 的前向计算。Softmax 是把一行分数转为和为 1 的概率的运算；BF16 是 16 位浮点格式；FP32 是 32 位浮点格式；RNE 是按最近值、平局取偶数的舍入规则。
+- **执行命令**：
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  find /opt/maca/include -iname '*mcblas*' | head -15
+  grep -n 'MCBLAS_GEMM_ALGO\|MCBLAS_GEMM_DEFAULT\|MCBLAS_COMPUTE_32F' /opt/maca/include/mcblas/mcblas.h | head -50
+  bash scripts/gemma4/build_infinilm.sh
+  ```
+
+- **涉及文件与改动说明**：
+  - `gemma4_eager_attention.hpp/.cpp`：`run` 接收 token-major 的 `Q[T,Q,D]` 与 `K/V[S,K,D]`；生产分块长度为 `min(512,T)`。掩码入口传 `q_start_pos+q_off`，核函数内再加局部行号，保证 `abs_q=q_start_pos+q_off+r`。
+  - `gemma4_attention_kernels.h/.maca`：每行一个 256 线程 Block，用 `__shared__ float[256]` 和同步树规约完成最大值与指数和；无 Wavefront-32 假设。`isfinite(row_max)` 为假时输出全零。每 256 个元素先读入寄存器，整块同步后再压缩写入行首，写后再次同步，防止 BF16 写覆盖尚未读取的 FP32 元素。
+  - 概率覆盖同一分数行的前半字节，`ld_p=2*S` BF16 元素；没有单独概率分配。融合核先将 QK 分数按官方 eager 的 BF16 结果做 RNE 舍入，再以 FP32 求最大值、指数和与归一化；这不另分配 BF16 分数矩阵。每组 `batchCount=Q/K`，QK/PV 均用 FP32 累加和 4 字节 float alpha/beta，GEMM、句柄创建、流设置及标量模式设置的状态均经 `blas_check` 处理。
+  - `StrictDecoder`：正式路径直接读取 Ring 的物理槽及设备 `positions`；全局/线性路径通过指针偏移定位首个 KV。Ring Cache 是按固定容量循环存储的 KV 缓存；Shared-KV 是共享已有层的 KV 指针的规则。超窗 Prefill 继续读取 Step 4.1 保留的完整瞬态锚点，全部共享消费者完成后释放。
+  - `d_img_group_ids` 是预留的设备端图像分组索引指针，文本默认空；当前非空会明确抛出未实现异常，没有声称完成同图双向掩码。
+  - `gemma4_attention_bindings.cpp` 暴露独立 `run/audit`，`gemma4_decoder_bindings.cpp` 暴露模型 `attention_workspace_audit`，`bindings.cc` 注册接口；`xmake.lua` 链接 `mcblas` 并添加新头文件依赖。
+- **关键参数与决策依据**：`kQueryChunkSize=512`，线程块 256；`MCBLAS_COMPUTE_32F`，`alpha=spec.attn_scaling=1.0f`，`beta=0.0f`，PV alpha=`1.0f`；`-D_GLIBCXX_USE_CXX11_ABI=1`。构建脚本使用 `pip install -e . --no-build-isolation --no-deps`，没有安装或替换 PyTorch。实际头文件为 `/opt/maca/include/mcblas/mcblas.h`。
+
+### **3.3 有限精度对照修正与真实验收**
+
+- **目的**：排除 GEMM 维度和 Ring 槽顺序改变浮点归约顺序造成的对照差异，同时严格保留工作区、Token 和历史门禁。ULP 是某个浮点值与相邻可表示值的距离；D2H 是设备到主机的数据传输。
+- **执行命令**：
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  python3 -u tests/gemma4/test_step4_2_chunked_attention_boundaries.py --part ops
+  python3 -u build/gemma4-step4.2/diagnose_blas.py
+  python3 -u build/gemma4-step4.2/diagnose_math.py
+  g++ -shared -fPIC -std=c++17 -D_GLIBCXX_USE_CXX11_ABI=1 -I"$MACA_PATH/include" tests/gemma4/metax_cache_copy_guard.cpp -ldl -o build/gemma4-step4.2/libcache_copy_guard.so
+  env LD_PRELOAD="$PWD/build/gemma4-step4.2/libcache_copy_guard.so" python3 -u tests/gemma4/test_step4_2_chunked_attention_boundaries.py --part model
+  bash scripts/gemma4/validate_step4_2.sh > build/gemma4-step4.2/validation.log 2>&1
+  ```
+
+- **涉及文件与改动说明**：
+  - 全矩阵物化对照实际保留 `Q*T*S` 的完整 FP32 分数，再一次处理全部分数行，不复用 512 行分数存储。为锁定有限精度运算次序，QK/PV 在两种模式都使用最多 512 列的 BLAS 面板。该对照通过多条固定面板 GEMM 生成并保留完整分数矩阵，2 GiB 工作区确实分配且实跑。
+  - 仅 `linear_reference=true` 的测试模式把其保留的完整线性历史的可见窗口排列为与 Ring 相同的物理槽顺序，仍只有 `N_kv` 头；正式 Ring 路径没有该拷贝，没有 Query 头展开。该设置用于控制 FP32 求和次序，不能据此声称任意排列的浮点归约都逐比特相同。
+  - 新测试对两种 4K 几何执行真实注意力。31B 官方配置实查窗口为 1024；初次大几何使用 W=512，最终按官方 W=1024 补跑完整算子验收后重建聚合报告，历史回归使用的实现未变化。并用逐头、逐 512 行的 PyTorch FP32 QK/Softmax/PV 计算参考，参考计算不采用本地 BF16 概率中间值。独立随机输入 Q/K 的标准差为 `1/sqrt(D)`，V 为标准正态分布。
+  - 64 组对照使用 D=256/512、G=8/2、W=512/1024 的完整组合，每组覆盖 8 个长度。另测设备 Ring 位置表、非零线性起点及全掩码零输出。
+  - 8 个模型提示由已有 T01 的真实 Token ID 确定性重复生成，没有宣称它们是自然长文数据集。`max_new_tokens=16`，遇 EOS 提前停止；EOS 是结束生成的标记，本次均以 106 结束。每组全部 Top-5 分数、相邻 ULP 与首二名间距保存到 `model.json`。
+  - `validate_step4_2.sh` 实际调用 Step 4.1，后者嵌套调用 3.2、3.1、2.2、2.1、1.1；另单独执行 1.2。校验各历史日志的新时间戳和 PASS 标记，避免把旧日志当成本次结果。
+- **关键参数与决策依据**：`LD_PRELOAD` 是让进程启动时加载拷贝监视动态库的环境变量。默认 `GEMMA4_SYNC_DEBUG=0`；`GEMMA4_CHECK_KERNEL_LAUNCH` 是检查设备核发射错误的宏，新增核发射由 `GEMMA4_CHECK_KERNEL_LAUNCH` 永久检查。`max_seq_len=2560`；模型贪婪生成；`allow_tf32=False`；随机种子 20260442；参考余弦阈值 `>0.99999`。8 组逐 Token 比较均无差异。
+
+### **3.4 工作日志追加、暂存检查与推送**
+
+- **目的**：将本步源码及完整记录保存到指定分支，排除构建文件。
+- **执行命令**：
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  python3 build/gemma4-step4.2/append_worklog.py
+  git check-ignore scripts/gemma4/validate_step4_2.sh worklogs/WORKLOG.md || true
+  git diff --check
+  git submodule foreach --recursive 'test -z "$(git status --porcelain)"'
+  git add csrc/models/gemma4/gemma4_eager_attention.hpp csrc/models/gemma4/gemma4_eager_attention.cpp csrc/models/gemma4/kernels/gemma4_attention_kernels.h csrc/models/gemma4/kernels/gemma4_attention_kernels.maca csrc/models/gemma4/gemma4_attention_bindings.cpp csrc/models/gemma4/gemma4_strict_decoder.hpp csrc/models/gemma4/gemma4_strict_decoder.cpp csrc/models/gemma4/gemma4_decoder_bindings.cpp csrc/pybind11/bindings.cc xmake.lua tests/gemma4/test_step4_2_chunked_attention_boundaries.py scripts/gemma4/validate_step4_2.sh worklogs/WORKLOG.md
+  git diff --cached --name-only
+  git commit -m "feat(gemma4): add chunked eager attention and zero-copy grouped GEMM"
+  git push origin feat/gemma4-metax
+  git add worklogs/WORKLOG.md
+  git commit -m "docs(worklog): record Step 4.2 source commit"
+  git push origin feat/gemma4-metax
+  git status --short
+  git rev-parse HEAD
+  git ls-remote origin refs/heads/feat/gemma4-metax
+  ```
+
+- **涉及文件与改动说明**：日志只追加到 `worklogs/WORKLOG.md`，顶部目录回填源码提交；没有创建独立步骤日志。`.gitignore` 已有 `!/scripts/gemma4/*.sh` 和 `!/worklogs/*.md`，检查两文件均未被忽略，无需多余改动。
+- **关键参数与决策依据**：目标 `origin feat/gemma4-metax`；源码提交见顶部目录，目录回填提交及远端一致性结果同时在交付回复列出。构建证据保留在未跟踪的 `build/gemma4-step4.2/`，不提交动态库、权重或临时诊断程序。
+
+## **4. 文件变更清单**
+
+| 文件路径 | 操作类型（新建/修改/删除） | 作用说明 |
+| --- | --- | --- |
+| `csrc/models/gemma4/gemma4_eager_attention.hpp` | 新建 | 独立模块接口、512 分块常量、单份工作区及只读审计。 |
+| `csrc/models/gemma4/gemma4_eager_attention.cpp` | 新建 | 受检分组 GEMM、strideA=0、FP32 分数、概率原地复用、全矩阵物化对照。 |
+| `csrc/models/gemma4/kernels/gemma4_attention_kernels.h` | 新建 | 融合掩码与 Softmax 核函数的宿主声明。 |
+| `csrc/models/gemma4/kernels/gemma4_attention_kernels.maca` | 新建 | 256 线程 FP32 规约、绝对位置掩码、全掩码保护和带同步的 BF16 原地压缩。 |
+| `csrc/models/gemma4/gemma4_attention_bindings.cpp` | 新建 | 独立注意力 run/audit 测试绑定。 |
+| `csrc/models/gemma4/gemma4_strict_decoder.hpp` | 修改 | 每个完整模型持有一个 Gemma4EagerAttention，所有层复用。 |
+| `csrc/models/gemma4/gemma4_strict_decoder.cpp` | 修改 | 替换原注意力；探针关闭时不做布局拷贝；线性测试对照读出顺序与 Ring 一致；先销毁 BLAS 再销毁流。 |
+| `csrc/models/gemma4/gemma4_decoder_bindings.cpp` | 修改 | 新增 attention_workspace_audit 只读接口。 |
+| `csrc/pybind11/bindings.cc` | 修改 | 注册独立注意力绑定。 |
+| `xmake.lua` | 修改 | 链接 mcblas，并追踪新核函数头文件依赖。 |
+| `tests/gemma4/test_step4_2_chunked_attention_boundaries.py` | 新建 | 2 种 4K 几何、64 组分块对照、设备位置掩码、8 组真实模型生成及拷贝审计。 |
+| `scripts/gemma4/validate_step4_2.sh` | 新建 | 构建、专项测试、全部历史入口、子模块与显存统一验收。 |
+| `worklogs/WORKLOG.md` | 修改 | 追加本条记录并维护步骤目录。 |
+
+## **5. 验收测试与定量门禁核对**
+
+- **验证命令**：
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  bash scripts/gemma4/validate_step4_2.sh > build/gemma4-step4.2/validation.log 2>&1
+  python3 -u tests/gemma4/test_step4_2_chunked_attention_boundaries.py --part ops > build/gemma4-step4.2/ops-final.log 2>&1
+  bash -n scripts/gemma4/validate_step4_2.sh
+  python3 build/gemma4-step4.2/recheck_all.py > build/gemma4-step4.2/recheck.log 2>&1
+  git diff --check
+  git submodule foreach --recursive 'test -z "$(git status --porcelain)"'
+  mx-smi
+  ```
+
+- **门禁核对表**：`cos_sim` 是两个输出向量的余弦相似度，`max_abs` 是逐元素差的最大绝对值。
+
+| 序号 | 验收项 | 目标标准 | 实测结果（附关键原始输出） | 结论 |
+| -- | --- | ---- | ------------- | ----------- |
+| 1 | 31B 几何 4K 工作区与正确性 | <=260 MiB；参考 cos>0.99999；无 KV 展开 | 两种几何均 `268435456 B=256.00 MiB`；物化对照 `2147483648 B`，8 倍压缩；参考值见下表；`kv_expansion_bytes=0,separate_probs_bytes=0,zero_copy_gqa=true` | PASS |
+| 2 | 分块数学等价 | 64 组 max_abs=0 且参考 cos>0.99999 | `64/64` 逐比特一致；最小参考 cos=0.999996814153245；全掩码零输出且有限 | PASS |
+| 3 | 真实 E2B 长上下文 | 8/8 HF eager 逐 Token 一致 | `8/8`，共 73 个 Token 一致；首步 logits 不声称逐比特一致，最大绝对差实际为 1.0625 | PASS |
+| 4 | 静态、受检发射与拷贝 | 禁止项 0，发射 100% 检查，D2H 最大 8 B | `model_name_matches=0,cpu_matches=0,launch_sites=25,checked_launch_sites=25`；8 组最大单次 D2H 均 8 B | PASS |
+| 5 | 历史回归与子模块 | 全部入口 PASS；text20=20/20；递归子模块干净 | 1.1、1.2、2.1、2.2、3.1、3.2、4.1 全部 PASS；Step 4.1 390 行 logits 逐比特一致；`text20_matches=20`；递归子模块状态为空；主仓提交后复核为空 | PASS |
+| 6 | 显存回落 | 基线 860 MiB，差<=2 MiB | `baseline_mib=860,after_exit_mib=860,delta_mib=0`；终端 `STEP_4_2_ALL_6_GATES_PASS` | PASS |
+
+工作区是本模块显式分配的临时分数存储；不包含输入 Q/K/V、输出、模型权重、KV 缓存和供应商 BLAS 自身内部资源。两个目标几何均没有其他模块临时设备分配。
+
+| 几何 | N_q / N_kv / D | T_q / S_kv | 工作区 B / MiB | 全矩阵对照 B / GiB | 压缩倍数 | 参考 cos_sim | max_abs |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 31B 全局 | 32 / 4 / 512 | 4096 / 4096 | 268435456 / 256.00 | 2147483648 / 2.00 | 8 | 0.999997035958630 | 0.015625 |
+| 31B 滑窗 W=1024 | 32 / 16 / 256 | 4096 / 4096 | 268435456 / 256.00 | 2147483648 / 2.00 | 8 | 0.999996922334499 | 0.015625 |
+
+下表每个长度列为分块版与全矩阵物化对照的 `max_abs`；64 项同时进行了 BF16 原始 16 位值相等检查，不只比较余弦。
+
+| D | G | W | 511 | 512 | 513 | 1023 | 1024 | 1025 | 2048 | 2560 | 参考最小 cos_sim |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 256 | 8 | 512 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 0.999996884099 |
+| 256 | 8 | 1024 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 0.999996962393 |
+| 256 | 2 | 512 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 0.999996917389 |
+| 256 | 2 | 1024 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 0.999996945407 |
+| 512 | 8 | 512 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 0.999996814153 |
+| 512 | 8 | 1024 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 0.999997013297 |
+| 512 | 2 | 512 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 0.999996859320 |
+| 512 | 2 | 1024 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 0.999996932517 |
+
+| 输入长度 | 实际生成数 | HF / Native 逐 Token | 首步 logits cos_sim | max_abs | 最大单次 D2H B | 模型工作区峰值 B |
+| --- | --- | --- | --- | --- | --- | --- |
+| 511 | 15 | 完全一致 | 0.999997220478790 | 0.4375 | 8 | 8355872 |
+| 512 | 14 | 完全一致 | 0.999996600950138 | 0.5625 | 8 | 8388608 |
+| 513 | 13 | 完全一致 | 0.999997581746610 | 0.5 | 8 | 8404992 |
+| 1023 | 7 | 完全一致 | 0.999996840490711 | 0.875 | 8 | 16760832 |
+| 1024 | 6 | 完全一致 | 0.999995029472322 | 0.875 | 8 | 16777216 |
+| 1025 | 5 | 完全一致 | 0.999997995947326 | 0.25 | 8 | 16793600 |
+| 1280 | 2 | 完全一致 | 0.999984350275218 | 1.0625 | 8 | 20971520 |
+| 2048 | 11 | 完全一致 | 0.999997311069116 | 0.375 | 8 | 33554432 |
+
+各长度的 HF 与 Native 完全相同的完整生成 Token ID：
+
+- `511`：`[19982, 33561, 238468, 237501, 215374, 123367, 71216, 237536, 170968, 159538, 237987, 237658, 29099, 236924, 106]`。
+- `512`：`[33561, 238468, 237501, 215374, 123367, 71216, 237536, 170968, 159538, 237987, 237658, 29099, 236924, 106]`。
+- `513`：`[238468, 237501, 215374, 123367, 71216, 237536, 170968, 159538, 237987, 237658, 29099, 236924, 106]`。
+- `1023`：`[170968, 159538, 237987, 237658, 29099, 236924, 106]`。
+- `1024`：`[159538, 237987, 237658, 29099, 236924, 106]`。
+- `1025`：`[237987, 237658, 29099, 236924, 106]`。
+- `1280`：`[236924, 106]`。
+- `2048`：`[215374, 123367, 71216, 237536, 170968, 159538, 237987, 237658, 29099, 236924, 106]`。
+
+原始证据：`build/gemma4-step4.2/acceptance.json`、`ops.json`、`model.json`、`source_audit.json`、`attention.log`、`ops-final.log`、`validation.log`、`recheck.log`、各 `step*-regression.log` 和 `after-smi.log`。HPCC/Mars SDK 不存在，相关编译和实机检查**未执行**；本步仅实机验证 MACA/MetaX 文本路径。
+
+## **6. 遇到的问题与解决记录**
+
+- **报错现象**：首次 D=256/G=8/W=512/T=1024 对照 `bitwise_equal=false,chunk_max_abs=0.0009765625`；只固定 PV 面板后 D=512/G=2/W=512/T=1024 仍有相同最大差。
+- **直接原因**：MACA 的 GEMM 在相同输入和 computeType 下，输出随 n 改变；供应商内部具体内核未追踪，不能声称已查明其调度实现。独立复现实测相同输入 PV 在 n=512 与 n=1024 下有 463 个 BF16 元素不同、最大差 0.00048828125；显式 algo -1、0..23、99..102 均不能消除该差异。math mode 0/16/2/1 也不能消除；18/17 设置返回 status=7，没有用于正式实现。
+- **处理方法**：全矩阵物化参考保留完整分数，但 QK 与 PV 固定相同 512 列面板以控制运算次序；重新真实执行全部 64 组及两种 4K 对照，全部逐比特通过。首两次失败证据分别在 `ops-attempt1.*`、`ops-attempt2.*`，诊断在 `diagnose_blas.log`、`diagnose_math.log`。
+
+- **报错现象**：首次历史回归 `RuntimeError: ring/linear logits differ bitwise at decode step 4`。
+- **直接原因**：绕回后物理 Ring 槽位顺序与线性参考的时间顺序不同，GEMM/Softmax 的浮点求和次序随之变化；不能据此把同一数学注意力声称为任意排序都逐比特相同。
+- **处理方法**：仅测试线性对照把可见 `N_kv` 头窗口排列为实际 Ring 槽位顺序，保留完整线性历史、独立缓存及原有窗口边界检查。正式推理不增加该读出副本，未复制为 `N_q` 头；Step 4.1 六种长度共 390 行 logits 的严格比较重新 PASS。失败证据保存在 `ring-attempt1.log`。
+
+- **报错现象**：原 Step 3.2 K=V 官方分支回归 `cos_sim=0.9999895601009979,max_abs=0.0078125`，未达到原有 `>0.99999` 阈值。
+- **直接原因**：已读取 Transformers `eager_attention_forward`：BF16 QK 矩阵乘法先产生 BF16 结果，再以 FP32 Softmax；初版直接以未舍入 FP32 QK 分数进入 Softmax，改变了官方舍入边界。
+- **处理方法**：融合核入口增加 `bf16_to_f32(f32_to_bf16(x))`，保留 FP32 分数分配和 FP32 Softmax 运算，恢复官方 BF16 QK 的 RNE 舍入点；没有修改旧测试、参考或阈值。重新执行全部 6 项门禁；该分支最终 `cos_sim=1.0,max_abs=0.0,factory_weight_slots=15`。失败证据保存在 `keqv-attempt1.log`。
+
+## **7. 下一步衔接**
+
+- **已就绪的输出物**：独立 `Gemma4EagerAttention`、模型共享工作区及只读审计、直接 Ring/全局/瞬态 KV 注意力路径、512 分块及完整物化参考、8 边界模型生成证据和统一验收入口。
+- **下一步计划**：等待 Step 4.3 的具体任务后，先加载恢复脚本并核对本步提交和工作区；不预先推断其实现范围。视觉分组指针只预留，尚未实现非空指针的视觉注意力行为。

@@ -1,5 +1,6 @@
 #pragma once
 #include "gemma4_kv_cache.hpp"
+#include "gemma4_eager_attention.hpp"
 #include "gemma4_weights.hpp"
 #include <infini/ops.h>
 namespace gemma4 {
@@ -18,6 +19,7 @@ public:
     std::map<std::string, std::shared_ptr<DeviceBuffer>> work, cosines, sines;
     std::unique_ptr<Gemma4KVCache> kv_cache;
     bool linear_reference = false;
+    std::unique_ptr<Gemma4EagerAttention> eager_attention;
     std::map<std::string, TensorView> probes;
     std::map<std::string, std::shared_ptr<DeviceBuffer>> probe_owners;
     explicit StrictDecoder(Gemma4Config, int, gemma4Stream_t borrowed_stream = nullptr);

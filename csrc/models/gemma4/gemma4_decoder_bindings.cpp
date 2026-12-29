@@ -30,6 +30,7 @@ void bind_gemma4_decoder(py::module_ &m) {
         .def("generate", &gemma4::Gemma4ForCausalLM::generate, py::arg("ids"), py::arg("max_new_tokens") = 16, py::arg("eos_token_ids") = std::vector<int64_t>{}, py::call_guard<py::gil_scoped_release>())
         .def("probe_views", [](gemma4::Gemma4ForCausalLM &m) {py::dict d;for(auto&[n,t]:m.decoder->probes){d[py::str(n)]=py::make_tuple(reinterpret_cast<uintptr_t>(t.data),t.shape);
 }return d; })
+        .def("attention_workspace_audit", [](gemma4::Gemma4ForCausalLM &m) { return py::module_::import("json").attr("loads")(m.decoder->eager_attention->audit().dump()); })
         .def("cache_audit", [](gemma4::Gemma4ForCausalLM &m) { return py::module_::import("json").attr("loads")(m.decoder->kv_cache->audit().dump()); })
         .def("reset_cursor_only", [](gemma4::Gemma4ForCausalLM &m) { m.decoder->reset_cursor_only(); })
         .def("set_linear_reference", [](gemma4::Gemma4ForCausalLM &m, bool yes) { m.decoder->set_linear_reference(yes); })
