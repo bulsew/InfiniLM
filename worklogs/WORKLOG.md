@@ -15,7 +15,7 @@
 | Step 4.1 | 已完成 | 682cf17 |
 | Step 4.2 | 已完成 | f55025f |
 | Step 4.3 | 已完成 | 1322f65 |
-| Step 5.1 | 已完成 | 本次源码提交，验收后回填 |
+| Step 5.1 | 已完成 | 5bd6736 |
 
 ---
 
@@ -3067,6 +3067,18 @@ Patch投影权重键为 `model.vision_tower.patch_embedder.input_proj.weight`，
 
 - **涉及文件与改动说明**：只向 `worklogs/WORKLOG.md` 追加本节并更新顶部目录；现有 `.gitignore` 已放行验收脚本及工作日志，无需额外修改。暂存清单检查排除build、artifacts、动态库、模型权重及凭据。
 - **关键参数与决策依据**：目标分支固定 `feat/gemma4-metax`；提交后本地HEAD必须与远端分支相等；递归子模块工作区必须为空。
+
+实际源码提交为 `5bd67363a113d948ab9039bccec87a71ceec208f`，输出 `17 files changed, 1606 insertions(+), 17 deletions(-)`；首次推送输出 `f3548f1..5bd6736 feat/gemma4-metax -> feat/gemma4-metax`，本地/远端均为上述完整哈希。随后仅回填总览表并执行：
+
+```bash
+cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+git add -- worklogs/WORKLOG.md
+git commit -m "docs(worklog): record Step 5.1 source commit"
+git push origin feat/gemma4-metax
+git status --porcelain
+git rev-parse HEAD
+git ls-remote origin refs/heads/feat/gemma4-metax
+```
 
 ## **4. 文件变更清单**
 
