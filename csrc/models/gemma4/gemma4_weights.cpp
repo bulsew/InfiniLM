@@ -38,7 +38,30 @@ DeviceBuffer::~DeviceBuffer() {
         if(pool) {pool->deallocate(data);} else {gemma4Free(data);}
     }
 }
-Gemma4Weights::Gemma4Weights(const Gemma4Config &c) {
+Gemma4Weights::Gemma4Weights(const Gemma4Config &c, bool vision_only) {
+    if(vision_only) {
+        if(!c.vision) throw std::runtime_error("vision configuration is absent");
+        const auto &v=*c.vision;
+        int H=v.hidden_size, D=v.head_dim, Q=v.num_attention_heads, K=v.num_key_value_heads, F=v.intermediate_size;
+        auto add=[&](const std::string &n,std::vector<int64_t> shape){expected["model.vision_tower."+n]=shape;};
+        auto linear=[&](const std::string &n,int out,int in){
+            add(n+".linear.weight",{out,in});
+            if(v.use_clipped_linears) for(auto bound:{"input_min","input_max","output_min","output_max"}) add(n+"."+bound,{1});
+        };
+        add("patch_embedder.input_proj.weight",{H,3*v.patch_size*v.patch_size});
+        add("patch_embedder.position_embedding_table",{2,v.position_embedding_size,H});
+        for(int i=0;i<v.num_hidden_layers;++i) {
+            auto n="encoder.layers."+std::to_string(i)+".";
+            for(auto norm:{"input_layernorm","post_attention_layernorm","pre_feedforward_layernorm","post_feedforward_layernorm"}) add(n+norm+".weight",{H});
+            add(n+"self_attn.q_norm.weight",{D});add(n+"self_attn.k_norm.weight",{D});
+            linear(n+"self_attn.q_proj",Q*D,H);linear(n+"self_attn.k_proj",K*D,H);
+            linear(n+"self_attn.v_proj",K*D,H);linear(n+"self_attn.o_proj",H,Q*D);
+            linear(n+"mlp.gate_proj",F,H);linear(n+"mlp.up_proj",F,H);linear(n+"mlp.down_proj",H,F);
+        }
+        if(v.standardize) {add("std_bias",{H});add("std_scale",{H});}
+        expected["model.embed_vision.embedding_projection.weight"]={c.hidden_size,H};
+        return;
+    }
     auto add = [&](std::string n, std::vector<int64_t> s) { expected["model.language_model." + n] = s; };
     int H = c.hidden_size, L = c.num_hidden_layers, P = c.hidden_size_per_layer_input;
     add("embed_tokens.weight", {c.vocab_size, H});
@@ -109,7 +132,7 @@ gemma4_bf16 *Gemma4Weights::get(const std::string &n) const {
 }
 void Gemma4Weights::assert_all_resident_on_metax0() const {
     if (entries.size() != expected.size()) {
-        throw std::runtime_error("missing text weights");
+        throw std::runtime_error("missing expected weights");
     }
     for (auto &[n, e] : entries) {
         if (e.copied != e.storage->bytes) {

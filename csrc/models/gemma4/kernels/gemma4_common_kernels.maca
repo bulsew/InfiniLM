@@ -62,23 +62,44 @@ __global__ void gemma4_clamp_0d_tensor_bf16_kernel(
 }
 __global__ void gemma4_rmsnorm_bf16_kernel(
         const gemma4_bf16 *x, const gemma4_bf16 *weight, gemma4_bf16 *y,
-        int num_rows, int hidden_dim, float eps) {
+        int num_rows, int hidden_dim, float eps, bool vision_order) {
     __shared__ float partial[kBlock];
     for (std::size_t row = blockIdx.x; row < static_cast<std::size_t>(num_rows); row += gridDim.x) {
         const std::size_t base = row * hidden_dim;
         float sum = 0.0F;
-        for (std::size_t j = threadIdx.x; j < static_cast<std::size_t>(hidden_dim); j += kBlock) {
-            const float u = bf16_to_f32(x[base + j]);
-            const float square = u * u;
-            sum = sum + square;
+        const int vision_width=hidden_dim<=256 ? kMetaXWavefrontSize/4 : kMetaXWavefrontSize;
+        if(vision_order) {
+            // MACA's actual continuous MeanOps kernel uses sequential vector
+            // lanes, ascending shuffle offsets, and split subgroups for D<=256.
+            // See torch/include/ATen/native/cuda/maca_kernels/reduce_continuous_kernels.cuh.
+            if(threadIdx.x<vision_width) {
+                int vec=hidden_dim>128 ? 4 : 1;
+                while(hidden_dim%vec) vec/=2;
+                for(int j=threadIdx.x*vec;j<hidden_dim;j+=vision_width*vec)
+                    for(int lane=0;lane<vec;++lane)if(j+lane<hidden_dim){float u=bf16_to_f32(x[base+j+lane]);sum+=u*u;}
+            }
+        } else {
+            for (std::size_t j=threadIdx.x;j<static_cast<std::size_t>(hidden_dim);j+=kBlock) {
+                const float u=bf16_to_f32(x[base+j]);sum=sum+u*u;
+            }
         }
         partial[threadIdx.x] = sum;
         __syncthreads();
-        for (unsigned step = kBlock / 2; step > 0; step >>= 1) {
-            if (threadIdx.x < step) partial[threadIdx.x] += partial[threadIdx.x + step];
-            __syncthreads();
+        if(vision_order) {
+            for(int step=1;step<vision_width;step*=2) {
+                float other=threadIdx.x+step<vision_width ? partial[threadIdx.x+step] : 0;
+                __syncthreads();
+                if(threadIdx.x<vision_width)partial[threadIdx.x]+=other;
+                __syncthreads();
+            }
+        } else {
+            for(unsigned step=kBlock/2;step>0;step>>=1){
+                if(threadIdx.x<step)partial[threadIdx.x]+=partial[threadIdx.x+step];
+                __syncthreads();
+            }
         }
-        const float inverse_rms = rsqrtf(partial[0] / hidden_dim + eps);
+        const float mean = vision_order ? partial[0] * (1.0F / hidden_dim) : partial[0] / hidden_dim;
+        const float inverse_rms = rsqrtf(mean + eps);
         for (std::size_t j = threadIdx.x; j < static_cast<std::size_t>(hidden_dim); j += kBlock) {
             float value = bf16_to_f32(x[base + j]) * inverse_rms;
             if (weight) value = value * bf16_to_f32(weight[j]);
@@ -125,12 +146,13 @@ void clamp_0d_bf16(const gemma4_bf16 *x, const gemma4_bf16 *d_min,
     GEMMA4_CHECK_KERNEL_LAUNCH(stream, "gemma4_clamp_0d_tensor_bf16_kernel");
 }
 void rmsnorm_bf16(const gemma4_bf16 *x, const gemma4_bf16 *weight,
-                  gemma4_bf16 *y, int num_rows, int hidden_dim, float eps, gemma4Stream_t stream) {
+                  gemma4_bf16 *y, int num_rows, int hidden_dim, float eps, gemma4Stream_t stream, bool vision_order) {
     if (num_rows <= 0 || hidden_dim <= 0 || !(eps > 0.0F) || !std::isfinite(eps))
         throw std::invalid_argument("Gemma4 RMSNorm requires positive rows, hidden_dim and finite eps");
     require_buffers(x, y, 1);
-    gemma4_rmsnorm_bf16_kernel<<<std::min(num_rows, 65535), kBlock, 0, stream>>>(x, weight, y, num_rows, hidden_dim, eps);
+    gemma4_rmsnorm_bf16_kernel<<<std::min(num_rows, 65535), kBlock, 0, stream>>>(x, weight, y, num_rows, hidden_dim, eps, vision_order);
     GEMMA4_CHECK_KERNEL_LAUNCH(stream, "gemma4_rmsnorm_bf16_kernel");
+    if(vision_order && gemma4StreamSynchronize(stream)!=0) throw std::runtime_error("vision RMS completion failed");
 }
 void embedding_scaled_bf16(const gemma4_bf16 *table, const int32_t *ids,
                            gemma4_bf16 *y, std::size_t num_tokens,

@@ -27,7 +27,7 @@ struct WeightEntry {
 };
 class Gemma4Weights {
 public:
-    explicit Gemma4Weights(const Gemma4Config &);
+    explicit Gemma4Weights(const Gemma4Config &, bool vision_only = false);
     std::map<std::string, std::vector<int64_t>> expected;
     std::map<std::string, WeightEntry> entries;
     void allocate_weight_on_device(const std::string &, const std::vector<int64_t> &);

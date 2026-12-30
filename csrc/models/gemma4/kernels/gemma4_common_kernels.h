@@ -16,9 +16,11 @@ void clamp_0d_bf16(const gemma4_bf16 *x, const gemma4_bf16 *d_min,
                    const gemma4_bf16 *d_max, gemma4_bf16 *y,
                    std::size_t n, gemma4Stream_t stream);
 // weight == nullptr selects the parameter-free variant; no +1 offset.
+// vision_reduction_order selects the installed MACA FP32 MeanOps order.
+// The default retains the established text-kernel numerical contract.
 void rmsnorm_bf16(const gemma4_bf16 *x, const gemma4_bf16 *weight,
                   gemma4_bf16 *y, int num_rows, int hidden_dim, float eps,
-                  gemma4Stream_t stream);
+                  gemma4Stream_t stream, bool vision_reduction_order = false);
 // IDs must be in [0, vocab_size). Output must not alias the embedding table.
 // sqrt(hidden_dim) is rounded to BF16 BEFORE the BF16 output multiplication.
 void embedding_scaled_bf16(const gemma4_bf16 *table, const int32_t *ids,

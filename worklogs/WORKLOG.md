@@ -15,6 +15,7 @@
 | Step 4.1 | 已完成 | 682cf17 |
 | Step 4.2 | 已完成 | f55025f |
 | Step 4.3 | 已完成 | 1322f65 |
+| Step 5.1 | 已完成 | 本次源码提交，验收后回填 |
 
 ---
 
@@ -2887,3 +2888,310 @@ SDK 是设备运行库及编译工具组成的软件开发套件；mxcc 是其�
 
 - **已就绪的输出物**：线程安全动态池与完整统计、四阶段跨容量重置、同容量快路径、物理前置检查、宿主和 Python 透传、真实 E2B 与极限占位的 26 轮证据、统一验收入口。
 - **下一步计划**：收到后续 Step 的具体要求后，先加载恢复脚本并核对本步提交。真实 31B 权重下载后的完整模型推理和内存峰值，需要另外实测；本步不以占位结果替代它。
+
+---
+
+# **工作日志：Step 5.1 — 16L / 27L 动态宽高比视觉编码器、二维 RoPE 与分块双向注意力**
+
+## **1. 基本信息**
+
+MACA 是本机GPU运行与编译软件开发套件（SDK），mxcc 是其中的设备代码编译器。BF16 是16位浮点格式，FP32 是32位浮点格式；ABI=1表示与定制PyTorch统一的C++二进制接口设置。Wavefront是硬件协同执行的线程组，本机每组64线程。BLAS是本步调用的矩阵乘法库接口，HF在下文指官方Transformers参考实现；Pybind11是暴露C++接口给Python的绑定库。
+
+| 字段 | 内容 |
+| ---- | -------------------------------------- |
+| 所属阶段 | Phase 5（对应里程碑 M12–M13） |
+| 执行状态 | 已完成；六项门禁全部 PASS。最终依据为 GPU 恢复后的 final-validation-v3.log 及本轮新生成报告。 |
+| 运行环境 | x86_64 / MetaX C550，板上65536 MiB、SDK可见65120 MiB、Wavefront=64 / MACA 3.10.2.6 / mxcc 1.0.0（-x maca）/ Python 3.12.11 / PyTorch 2.10.0+metax3.10.2.6 / Transformers 5.24.1 / ABI=1 |
+| 前置依赖 | Step 4.3（确认已满足，源码1322f65、目录回填f3548f1）；复用 Step 2.2 核函数、Step 4.2 分组 BLAS 和 Step 4.3 内存池。 |
+
+## **2. 这一步干了什么（目标与结果摘要）**
+
+- 逐项检查 Transformers 中已安装的官方视觉实现。Transformers 是本项目用作参考计算的 Python 模型库；四款配置各20项与 HF meta 实例一致，二维位置、RoPE、裁剪、池化、标准化和投影均完成真实张量断言。
+- 实现可独立调用的 Gemma4VisionEncoder。该 C++ 类把 Patch 嵌入、16/27层编码、池化和文本空间投影全部放在 MetaX 设备执行，所有视觉权重及裁剪标量驻留 metax:0。
+- 实现 B_q=512 的查询分块与逐头计算；B_q 表示一次处理的查询数量。最大10080 Patch 注意力总工作区实测 39,354,368 B（37.53125 MiB），包含显式8 MiB BLAS工作区，无 KV 展开、无独立概率缓冲。
+- 真实16层权重完成23组合/22图，投影特征最小余弦 0.9999971994590972；27层确定性合成权重完成15组合，最小余弦 0.9999780351830290；物理64 GiB压力峰值 62791 MiB，零 BLOCKED、零 OOM。OOM 指设备内存分配失败。
+- 若缺少本步，后续图像输入无法得到文本隐藏维度的视觉软 Token，独立装载/编码接口也不存在，将出现缺少 Gemma4VisionEncoder 接口或视觉权重形状不匹配。当前仍未实现后续多模态 Token 合并与端到端图文生成。
+
+## **3. 具体怎么干的（按执行顺序逐项记录）**
+
+### **3.1 官方公式、预处理及配置实查**
+
+- **目的**：确认全部实际公式与轴序，避免将文本注意力规则或原需求中的错误 Patch 数量用于视觉实现。Patch 是图像预处理得到的固定16×16像素块；RoPE 是按坐标旋转注意力向量的计算。
+- **执行命令**：以下为实际执行的读取命令；范围完整覆盖视觉层、池化、投影与图像特征入口。
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  python3 - <<'PY'
+  from pathlib import Path
+  base=Path('/opt/conda/lib/python3.12/site-packages/transformers/models/gemma4')
+  lines=(base/'modeling_gemma4.py').read_text().splitlines()
+  for a,b in [(167,214),(575,700),(703,758),(836,1004),(2048,2140),(2250,2273)]:
+      print('\n'.join(f'{i}: {lines[i-1]}' for i in range(a,b+1)))
+  PY
+  sed -n '270,340p' /opt/conda/lib/python3.12/site-packages/transformers/models/gemma4/configuration_gemma4.py
+  ```
+
+- **涉及文件与改动说明**：修改 `csrc/models/gemma4/gemma4_config.hpp` 和 `.cpp`，新增结构化 `VisionConfig::from_json/to_json`，由 `vision_config` 生成 `vision_spec`；校验头数整除、head_dim能被4整除、激活、RoPE类型、eps、dropout及bias限制。
+- **关键参数与决策依据**：`image_processing_gemma4.py:219–220` 明确 `max_patches=max_soft_tokens*pooling_kernel_size**2`；1120预算对应10080补齐 Patch。4480不能被9整除，官方池化抛 `Cannot pool ... k^2 times length ...`。按用户批准，完整编码及压力使用10080，另测4480注意力，不修改官方配置或预处理。
+
+下表行号均属于上述 `modeling_gemma4.py`，源码路径已逐项写入 `formulas.json`。
+
+| 官方源码行号 | 检查对象 | 确认的公式与数据类型 |
+| --- | --- | --- |
+| 167–193 | ClippableLinear | 输入 clamp → 无 bias linear → 输出 clamp；裁剪值是设备端标量，非权重裁剪 |
+| 196–214 | RMSNorm | FP32 mean(x²)+eps，pow(-0.5)，有参时直接乘 learned weight，最后转回输入 dtype |
+| 575–617 | Patch/位置表 | 2*(pixels-0.5) 后投影；表 [2,10240,H_vis] 的轴0=x、轴1=y；先 BF16 x+y，再 BF16 加 Patch 特征；Padding 位置嵌入置零 |
+| 620–684 | 二维空间池化 | cell=x//3+(max_x//3)*(y//3)，固定1/9 FP32累加，先舍入 BF16，再 FP32 乘 sqrt(H_vis) |
+| 687–700 | MLP | down(tanhGELU(gate(x))*up(x))，保持官方 BF16 运算边界 |
+| 703–758；836–889 | 二维 RoPE | 单轴 D/2；inv_freq[j]=1/theta^(2j/(D/2))；先 x 子空间后 y；各自半切片配对，偏移 D/4；cos/sin 和乘法结果按 BF16 边界舍入 |
+| 892–959 | 双向注意力 | Q/K 有参 RMSNorm，V 无参 RMSNorm；scaling=1.0；非因果有效 Patch 相互可见 |
+| 962–1004 | 编码层 | 4个有参 RMSNorm、2次残差；并非2-Norm结构 |
+| 2048–2113 | 视觉塔末端 | 池化→剔除 Padding cell→可选 FP32 (features-std_bias)*std_scale→BF16 |
+| 2116–2140；2250–2273 | 投影/图像特征接口 | 无参 FP32 RMSNorm→BF16→无 bias embedding_projection；输出按图分割的视觉软 Token |
+
+四款配置逐字段实测；meta 实例是只创建参数形状、不分配真实权重的官方模块。
+
+| 字段 | E2B / E4B | 31B / 26B-A4B |
+| --- | --- | --- |
+| attention_bias | false | false |
+| attention_dropout | 0.0 | 0.0 |
+| default_output_length | 280 | 280 |
+| global_head_dim | 64 | 72 |
+| head_dim | 64 | 72 |
+| hidden_activation | "gelu_pytorch_tanh" | "gelu_pytorch_tanh" |
+| hidden_size | 768 | 1152 |
+| initializer_range | 0.02 | 0.02 |
+| intermediate_size | 3072 | 4304 |
+| max_position_embeddings | 131072 | 131072 |
+| num_attention_heads | 12 | 16 |
+| num_hidden_layers | 16 | 27 |
+| num_key_value_heads | 12 | 16 |
+| patch_size | 16 | 16 |
+| pooling_kernel_size | 3 | 3 |
+| position_embedding_size | 10240 | 10240 |
+| rms_norm_eps | 1e-06 | 1e-06 |
+| rope_parameters | {"rope_theta": 100.0, "rope_type": "axial"} | {"rope_theta": 100.0, "rope_type": "axial"} |
+| standardize | false | true |
+| use_clipped_linears | true | false |
+
+原始配置中的旧 `rope_type=default` 按HF行为归一为 `axial`；上表记录归一后的运行字段，不改写原模型配置文件。
+
+Patch投影权重键为 `model.vision_tower.patch_embedder.input_proj.weight`，形状分别 `[768,768]` / `[1152,768]`；位置表键为同前缀的 `position_embedding_table`，形状 `[2,10240,768]` / `[2,10240,1152]`。最终投影键为 `model.embed_vision.embedding_projection.weight`，形状 `[H_text,H_vis]`。D=64时单轴宽32、配对偏移16；D=72时单轴宽36、偏移18；两者各4096坐标 RoPE 对比 `max_abs=0.0`。
+
+### **3.2 设备核函数与视觉权重装载**
+
+- **目的**：支持非2幂头维度、设备端标量裁剪与全掩码安全输出，保持权重及中间计算在GPU。
+- **执行命令**：统一脚本真实执行下列公式和精度入口；拷贝监视器通过 LD_PRELOAD 加载，记录编码区间的内存复制与分配。LD_PRELOAD 是为本次进程提前加载监视动态库的环境变量。
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  # 以下循环由 validate_step5_1.sh 实际执行。
+  for mode in formulas real synthetic_reference synthetic pressure; do
+    env LD_PRELOAD="$PWD/build/gemma4-step5.1/libvision_copy_guard.so${LD_PRELOAD:+:$LD_PRELOAD}" \
+      python3 -u tests/gemma4/test_step5_1_vision_tower.py --mode "$mode" \
+      > "build/gemma4-step5.1/$mode.log" 2>&1
+  done
+  ```
+
+- **涉及文件与改动说明**：新增 `kernels/gemma4_vision_kernels.h` / `.maca`：像素缩放、位置查表、二维旋转、原地Softmax、BF16压缩与行整理、二维池化索引、FP32池化、标准化和显式RNE转换。RNE 是舍入到最近数、正好居中时取偶数的转换规则。修改 `gemma4_common_kernels.h/.maca`，增加默认关闭的视觉规约顺序参数，文本默认行为保持原路径。修改 `gemma4_weights.hpp/.cpp`、`python/infinilm/models/gemma4/loader.py`，新增 vision-only 权重清单及 `load_vision_model`；通过 `safe_open` 读取CPU BF16加载源，再以 `data_ptr()` 地址一次写入设备，不调用 `.numpy()`。CPU加载源不属于运行时CPU权重。
+- **关键参数与决策依据**：Softmax 为256物理线程、显式共享内存规约；按已批准的官方逻辑组顺序，长行使用4/8个64项逻辑组，组内折半、组总和顺序累加；FP32寄存器、零独立概率缓冲，全屏蔽行返回0。真实权重为659张量、337089408 B，含448个形状 `[1]` 的裁剪标量；合成27层权重为356张量、1151487072 B，二者 `cpu_tensors=0`。
+
+### **3.3 完整编码器、分块注意力与内存释放**
+
+- **目的**：串联全部视觉层，并把高分图注意力工作区限制在150 MiB以下。
+- **执行命令**：构建安装由验收入口调用，以下构建脚本本轮确已执行。`--no-deps` 阻止pip更换已有依赖，`--no-build-isolation` 使用当前定制环境构建。
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  bash scripts/gemma4/build_infinilm.sh
+  # build_infinilm.sh 中实际执行的安装命令：
+  python3 -m pip install -e . --no-build-isolation --no-deps --disable-pip-version-check
+  ```
+
+- **涉及文件与改动说明**：新增 `gemma4_vision_encoder.hpp/.cpp`、`gemma4_vision_bindings.cpp`；修改 `csrc/pybind11/bindings.cc` 注册独立类和公式测试接口；修改 `xmake.lua` 将视觉头文件纳入 `.maca` 依赖。动态激活、线性层FP32暂存及BLAS工作区均来自现有 `ReusableMemoryPool`。该内存池在调用结束后缓存空闲块，并由 `trim_memory()` 同步、销毁借用工作区的BLAS句柄、释放缓存，下次编码按需重建句柄。
+- **关键参数与决策依据**：查询块512，逐头处理，`strideA=0`，`MCBLAS_COMPUTE_32F`，alpha/beta均为4字节float。线性层使用FP32输出后自定义设备RNE转换，输入裁剪区和FP32输出区不重叠；scratch按 `N*max(H,F,QD,KD,pixel_dim,textH)*6` 字节预留。D=72采用实际查询宽、单batch、FP32 QK/PV输出；D=64保留经对齐的SDK计算几何，小序列分Key保留完整Query宽度，PV补齐1024列并广播重复batch，只有第一份输出使用。后者增加计算量，不展开KV。保守同步仍存在，本步不宣称吞吐优化。
+
+工作区上界为 `512*N*4 + max(512*N*2,Q*1024*D*2) + 8*1024**2` 字节；N=10080实测与审计一致：分数/辅助区30965760 B，加BLAS后39354368 B。RoPE频率常数以CPU FP32初始化并一次上传16/18个float，编码期间不回读图像激活。独立27层4480注意力对比余弦0.9999999944326412、最小逐Token余弦0.9999979042697076、max_abs=0.000244140625。
+
+### **3.4 GPU恢复后复测、完整验收与历史回归**
+
+- **目的**：排除异常GPU状态，使用当前源码重新生成全部验收证据，禁止复用此前成功报告替代最终结果。
+- **执行命令**：
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  /opt/maca/mxgpu_llvm/bin/mxcc -x maca --offload-arch=xcore1002 -O2 -std=c++17 \
+    -D_GLIBCXX_USE_CXX11_ABI=1 build/gemma4-step5.1/sdk_smoke.maca \
+    -o build/gemma4-step5.1/restart-check-1140/sdk_smoke
+  timeout 40s build/gemma4-step5.1/restart-check-1140/sdk_smoke
+  timeout 90s python3 -u - <<'PY' > build/gemma4-step5.1/restart-check-1140/torch.log 2>&1
+  import torch
+  print('TORCH',torch.__version__,'ABI',int(torch._C._GLIBCXX_USE_CXX11_ABI),flush=True)
+  for i in range(5):
+      x=torch.ones(16,16,device='cuda',dtype=torch.bfloat16)
+      y=x@x
+      torch.cuda.synchronize()
+      assert y.eq(16).all()
+      print('TORCH_BASIC_PASS',i,y[0,0].item(),flush=True)
+  print('ALL_BASIC_PASS',flush=True)
+  PY
+  env GEMMA4_SYNC_DEBUG=0 LD_PRELOAD="$PWD/build/gemma4-step5.1/libvision_copy_guard.so" \
+    timeout 240s python3 -u build/gemma4-step5.1/check_repeat.py \
+    > build/gemma4-step5.1/restart-check-1140/repeat-vision.log 2>&1
+  bash scripts/gemma4/validate_step5_1.sh > build/gemma4-step5.1/final-validation-v3.log 2>&1
+  ```
+
+- **涉及文件与改动说明**：新增 `tests/gemma4/test_step5_1_vision_tower.py`、可执行 `scripts/gemma4/validate_step5_1.sh`。脚本重建扩展，执行公式、真实权重、独立HF合成参考、相同权重本地计算及物理压力，再调用 `validate_step4_3.sh` 递归运行全部历史步骤；报告修改时间必须不早于本轮基线，不能读取过期PASS。诊断文件保留在忽略的 `build/gemma4-step5.1/`。
+- **关键参数与决策依据**：SDK最小测试返回 `mcMalloc=0`、`launch=0`、`synchronize=0`、`copy=0 value=7`；独立PyTorch 16×16 BF16矩阵乘5次均得16.0，ABI=1。V01–V04连续4轮，本地及HF各自重复差异均0。合成参考与本地分进程，权重SHA256同为 `46f425f5a65389ed8a165986eb95cf082e7e01221cf2ee9dcdb14b5d116a8acd`；固定seed=20261229、linear std=0.02、Q/K norm gain=D^(-1/4)、残差分支norm gain=(2*depth)^(-1/2)，使用非零随机BF16权重，不能代表31B预训练精度。
+
+### **3.5 日志、产物检查与GitHub交付**
+
+- **目的**：保留完整结果与已批准差异，按单文件追加规范上传可审阅源码。
+- **执行命令**：以下命令在验收后实际执行；对应源码提交由单独的目录回填提交记录，避免提交哈希自引用。
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  git diff --check
+  git submodule foreach --recursive 'test -z "$(git status --porcelain)"'
+  git -C third_party/InfiniCore status --porcelain
+  git status --short
+  git add -- csrc/models/gemma4 csrc/pybind11/bindings.cc \
+    python/infinilm/models/gemma4/loader.py xmake.lua \
+    tests/gemma4/test_step5_1_vision_tower.py scripts/gemma4/validate_step5_1.sh worklogs/WORKLOG.md
+  git diff --cached --name-only
+  git commit -m "feat(gemma4): add validated MetaX vision encoder"
+  git push origin feat/gemma4-metax
+  git rev-parse HEAD
+  git ls-remote origin refs/heads/feat/gemma4-metax
+  ```
+
+- **涉及文件与改动说明**：只向 `worklogs/WORKLOG.md` 追加本节并更新顶部目录；现有 `.gitignore` 已放行验收脚本及工作日志，无需额外修改。暂存清单检查排除build、artifacts、动态库、模型权重及凭据。
+- **关键参数与决策依据**：目标分支固定 `feat/gemma4-metax`；提交后本地HEAD必须与远端分支相等；递归子模块工作区必须为空。
+
+## **4. 文件变更清单**
+
+| 文件路径 | 操作类型（新建/修改/删除） | 作用说明 |
+| ----- | -------------- | ---- |
+| `csrc/models/gemma4/gemma4_config.hpp` | 修改 | 声明VisionConfig结构 |
+| `csrc/models/gemma4/gemma4_config.cpp` | 修改 | 配置解析校验与vision_spec输出 |
+| `csrc/models/gemma4/gemma4_weights.hpp` | 修改 | 声明独立视觉权重清单构造参数 |
+| `csrc/models/gemma4/gemma4_weights.cpp` | 修改 | 视觉形状清单、设备分配与标量[1]约定 |
+| `csrc/models/gemma4/kernels/gemma4_common_kernels.h` | 修改 | 声明默认关闭的视觉RMS规约参数 |
+| `csrc/models/gemma4/kernels/gemma4_common_kernels.maca` | 修改 | 视觉RMS规约实现，保持文本默认计算 |
+| `csrc/models/gemma4/kernels/gemma4_vision_kernels.h` | 新建 | 声明视觉设备核函数接口 |
+| `csrc/models/gemma4/kernels/gemma4_vision_kernels.maca` | 新建 | 位置、RoPE、原地Softmax、池化、标准化与RNE转换 |
+| `csrc/models/gemma4/gemma4_vision_encoder.hpp` | 新建 | 声明编码、审计、trim和注意力测试接口 |
+| `csrc/models/gemma4/gemma4_vision_encoder.cpp` | 新建 | 完整设备视觉编码、分块BLAS和内存池管理 |
+| `csrc/models/gemma4/gemma4_vision_bindings.cpp` | 新建 | 独立视觉类及公式测试Python接口 |
+| `csrc/pybind11/bindings.cc` | 修改 | 注册视觉接口 |
+| `python/infinilm/models/gemma4/loader.py` | 修改 | safe_open/data_ptr独立视觉装载与驻留审计 |
+| `xmake.lua` | 修改 | 视觉核函数头文件构建依赖 |
+| `tests/gemma4/test_step5_1_vision_tower.py` | 新建 | 官方公式、真实/合成精度、4480注意力及物理显存测试 |
+| `scripts/gemma4/validate_step5_1.sh` | 新建 | 六项定量门禁和历史回归统一入口，权限755 |
+| `worklogs/WORKLOG.md` | 修改 | 追加本步七节记录并更新目录 |
+
+## **5. 验收测试与定量门禁核对**
+
+- **验证命令**：
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  bash scripts/gemma4/validate_step5_1.sh > build/gemma4-step5.1/final-validation-v3.log 2>&1
+  cat build/gemma4-step5.1/acceptance.json
+  mx-smi
+  ```
+
+- **门禁核对表**：
+
+| 序号 | 验收项 | 目标标准 | 实测结果（附关键原始输出） | 结论 |
+| -- | --- | ---- | ------------- | ----------- |
+| 1 | 官方公式与四配置 | 每款字段100%一致，位置/RoPE/裁剪/池化/标准化/投影断言通过 | 4×20字段一致；D64/D72各4096坐标max_abs=0；有参/无参RMSNorm D64/72/768/1152均max_abs=0；STEP_5_1_FORMULAS_PASS | PASS |
+| 2 | 真实16层视觉精度 | 全部图像cos_sim>0.9999，无NaN/Inf，权重设备驻留且编码零D2H | 23组合/22图，最小0.9999971994590972；659张量/448裁剪标量，cpu_tensors=0；编码D2H=0；Golden cos=1.0、max_abs=0.0 | PASS |
+| 3 | 27层D72精度与64GiB压力 | 合成全用例cos>0.9999；4480注意力；10080完整编码工作区<150MiB、整卡<65260MiB、零OOM/BLOCKED | 15组合最小0.9999780351830290；4480注意力cos=0.9999999944326412；工作区37.53125MiB；峰值62791MiB；blocked=0、oom=0 | PASS |
+| 4 | 静态约束和受检发射 | CPU引用/模型名硬编码均0，全部发射受检 | 模型目录匹配0；发射36/36，其中新增视觉文件11/11 | PASS |
+| 5 | 全历史与子模块 | Step1.1至4.3全部真实重跑PASS，递归子模块干净 | STEP_4_3_ALL_6_GATES_PASS；历史报告时间均在本轮之后；递归status为空 | PASS |
+| 6 | 显存归零 | 860MiB±2，压力trim回到静态+KV基线±2MiB | 启动860MiB，全部退出860MiB；压力61963→61963MiB；SDK free 2626531328→2626531328 B | PASS |
+
+最终统一入口打印 `STEP_5_1_ALL_6_GATES_PASS`。历史链包含Step1.2两次各47组官方参考生成及重复性验证；不是只检查已有报告标记。
+
+真实16层完整结果如下。cos_sim按每个完整特征矩阵展平计算，表内保留12位小数，原始精度及逐Token最小值保留在JSON报告；max_abs分别属于投影输出和投影前视觉塔输出，二者数值范围不同。全部真实图像投影的逐Token最小余弦为0.9999901286435326；合成组对应值为0.9999673075069390，也均超过0.9999。
+
+| 用例 / 图像 / 预算 | 有效/补齐 Patch | 软 Token | 投影 cos_sim | 投影 max_abs | 视觉塔 cos_sim | 视觉塔 max_abs |
+| --- | --- | --- | --- | --- | --- | --- |
+| V01 / V01 / 70 | 576/630 | 64 | 0.999997325108 | 0.015625 | 0.999999597327 | 128.0 |
+| V02 / V02 / 70 | 567/630 | 63 | 0.999997481922 | 0.015625 | 0.999999250924 | 256.0 |
+| V03 / V03 / 140 | 1089/1260 | 121 | 0.999997411418 | 0.015625 | 0.999999433461 | 256.0 |
+| V04 / V04 / 140 | 1170/1260 | 130 | 0.999997722156 | 0.03125 | 0.999999749778 | 32.0 |
+| V05 / V05 / 280 | 2304/2520 | 256 | 0.999997199459 | 0.0234375 | 0.999999050549 | 256.0 |
+| V06 / V06 / 280 | 2394/2520 | 266 | 0.999997625790 | 0.03125 | 0.999999475384 | 256.0 |
+| V07 / V07 / 560 | 4761/5040 | 529 | 0.999997430082 | 0.03125 | 0.999999363372 | 256.0 |
+| V08 / V08 / 560 | 4860/5040 | 540 | 0.999997551741 | 0.03125 | 0.999999479844 | 256.0 |
+| V09 / V09 / 1120 | 9801/10080 | 1089 | 0.999997577416 | 0.03125 | 0.999999481677 | 256.0 |
+| V10 / V10 / 1120 | 9576/10080 | 1064 | 0.999997515412 | 0.03125 | 0.999999447508 | 256.0 |
+| V11 / V11 / 1120 | 9504/10080 | 1056 | 0.999997695671 | 0.03125 | 0.999999582905 | 256.0 |
+| V12 / V12 / 1120 | 9072/10080 | 1008 | 0.999997558812 | 0.03125 | 0.999999496358 | 256.0 |
+| V13 / V13 / 1120 | 9882/10080 | 1098 | 0.999997621334 | 0.03125 | 0.999999532145 | 256.0 |
+| V14 / V14 / 1120 | 9882/10080 | 1098 | 0.999997605519 | 0.03125 | 0.999999564994 | 128.0 |
+| V15 / V15 / 1120 | 9801/10080 | 1089 | 0.999997730846 | 0.03125 | 0.999999559953 | 256.0 |
+| V16 / V16 / 1120 | 9801/10080 | 1089 | 0.999997622503 | 0.03125 | 0.999999439283 | 256.0 |
+| V17 / V17 / 1120 | 9801/10080 | 1089 | 0.999997721660 | 0.03125 | 0.999999603288 | 128.0 |
+| V18 / V18 / 1120 | 9801/10080 | 1089 | 0.999997601988 | 0.03125 | 0.999999427224 | 256.0 |
+| V19 / V19 / 280 | 2304/2520 | 256 | 0.999997238958 | 0.03125 | 0.999999285639 | 256.0 |
+| V19 / V20 / 280 | 2304/2520 | 256 | 0.999997605600 | 0.03125 | 0.999999486182 | 256.0 |
+| V21 / V01 / 280 | 2304/2520 | 256 | 0.999997282967 | 0.03125 | 0.999999407756 | 256.0 |
+| V21 / V21 / 280 | 2304/2520 | 256 | 0.999997602520 | 0.03125 | 0.999999629719 | 128.0 |
+| V21 / V22 / 280 | 2304/2520 | 256 | 0.999997485120 | 0.03125 | 0.999999304698 | 256.0 |
+
+27层完整合成结果如下，覆盖方图、横图、竖图和五档预算；未下载31B预训练权重，不声称通过27层预训练权重验收。
+
+| 用例 / 预算 | 补齐 Patch | 软 Token | 投影 cos_sim | 投影 max_abs | 视觉塔 cos_sim | 视觉塔 max_abs |
+| --- | --- | --- | --- | --- | --- | --- |
+| V01 / 70 | 630 | 64 | 0.999978035183 | 0.0234375 | 0.999982637029 | 1.0 |
+| V01 / 140 | 1260 | 121 | 0.999979077922 | 0.0234375 | 0.999983628256 | 1.25 |
+| V01 / 280 | 2520 | 256 | 0.999980018580 | 0.0234375 | 0.999984352927 | 1.5 |
+| V01 / 560 | 5040 | 529 | 0.999980250577 | 0.0234375 | 0.999984562252 | 1.5 |
+| V01 / 1120 | 10080 | 1089 | 0.999980792100 | 0.03125 | 0.999984966338 | 1.5 |
+| V02 / 70 | 630 | 63 | 0.999979826168 | 0.0234375 | 0.999983904605 | 1.25 |
+| V02 / 140 | 1260 | 130 | 0.999980083557 | 0.0234375 | 0.999984013799 | 1.5 |
+| V02 / 280 | 2520 | 266 | 0.999980853073 | 0.0234375 | 0.999984886342 | 1.5 |
+| V02 / 560 | 5040 | 540 | 0.999981352238 | 0.0234375 | 0.999985227663 | 1.5 |
+| V02 / 1120 | 10080 | 1064 | 0.999981601641 | 0.0234375 | 0.999985507031 | 1.5 |
+| V14 / 70 | 630 | 60 | 0.999979811979 | 0.0234375 | 0.999983630913 | 1.5 |
+| V14 / 140 | 1260 | 126 | 0.999980652144 | 0.021484375 | 0.999984543070 | 1.0 |
+| V14 / 280 | 2520 | 270 | 0.999981070251 | 0.0234375 | 0.999985012789 | 1.5 |
+| V14 / 560 | 5040 | 516 | 0.999981503492 | 0.0234375 | 0.999985330759 | 1.5 |
+| V14 / 1120 | 10080 | 1098 | 0.999981882491 | 0.0234375 | 0.999985709503 | 1.5 |
+
+物理压力：最大10080补齐Patch、9801有效Patch（99×99），27层、D72、KV cap=2048。静态等效payload=62546173024 B，其中扣除已驻留视觉权重1151487072 B，实际占位61394685952 B，额外guard=11MiB；静态占用60997MiB，静态+KV基线61963MiB，0.2秒采样峰值62791MiB，trim后61963MiB。最大形状预热回收读数为2400, 2400MiB；使用相同形状稳定预热后对比SMI和SDK可用字节，避免把首次加载SDK内核的常驻开销误判成泄漏。
+
+## **6. 遇到的问题与解决记录**
+
+- **报错现象**：原需求4480 Patch完整编码不满足官方3×3池化约束；官方检查要求 `k_squared * length == input_seq_len`。
+  **直接原因**：4480不能被9整除，且1120软Token实际预处理为10080补齐Patch。
+  **处理方法**：用户批准按10080完整编码/物理压力验收，4480保留为独立注意力路径；两类最终均通过。
+- **报错现象**：严格整块Softmax折半的早期V03余弦约0.9998494，另一通用512面板方案约0.9998196691，均低于0.9999。
+  **直接原因**：FP32规约顺序与当前MACA PyTorch二进制不一致，另有SDK对BLAS查询/batch几何采用不同BF16累加舍入边界。
+  **处理方法**：按用户批准使用64项逻辑组的组内共享内存折半与有序组间求和；保留D64已对齐的BLAS几何，D72独立FP32输出转换。最终真实16层最小余弦0.9999971994590972。
+- **报错现象**：参考模型初期自动使用SDPA，且整体 `.to(BF16)` 把RoPE inv_freq转为BF16。
+  **直接原因**：测试初始化与用户指定的eager BF16模型参考条件不一致。SDPA 是另一种融合注意力执行入口；inv_freq 是RoPE频率表。
+  **处理方法**：显式eager，按官方频率构造函数恢复FP32频率缓冲；官方forward公式未修改；D64/D72各4096坐标逐元素完全一致。
+- **报错现象**：未做方差控制的随机27层权重曾测得余弦0.9328649672。
+  **直接原因**：scaling=1的深层未训练随机网络对BF16差异持续放大，不能作为合理的稳定精度参考。
+  **处理方法**：明确固定种子及非零方差控制参数，HF/本地相同权重SHA256逐字节一致；独立进程参考，最终15组均通过。不把该结论扩展到尚未下载的27层预训练权重。
+- **报错现象**：反复出现 `Memory exception on virtual address 0x0`、`mcruntime api will be disabled`；最终验收v2还曾在V04得到0.9998378281678494、max_abs=0.1328125。同二进制重测又得到0.9999977221556726。
+  **直接原因**：未获得SDK内部源码，无法确认空地址异常的内部根因。同步、句柄销毁顺序、8/64MiB工作区和独立原始SDK输入均不能单独证明修复。随后独立PyTorch及最小SDK程序也失败，说明当时GPU运行状态已异常，不能把全部失败归因于视觉算子。
+  **处理方法**：保留全部失败日志；线性层采用FP32输出和自定义设备RNE转换，保留保守依赖同步；`trim_memory`先销毁BLAS句柄再释放其工作区。用户在平台重启GPU后，SDK小核函数、PyTorch5轮、视觉4轮和本轮完整六门禁全部通过；不宣称已证明SDK内部故障机制。
+- **报错现象**：异常GPU状态下 `DMAQueue create failed`、`resource limits is null`、`cudaErrorIllegalInstruction`；容器内复位返回 `Sysfs write error: Read-only file system`。
+  **直接原因**：容器/sys只读，不能执行宿主机PCI复位；驱动日志dmesg权限不足。临时EAGER模块诊断又出现xcore1002二进制缺失，未采纳该环境设置。
+  **处理方法**：源码/日志已在/data及本机双份保存；用户完成平台侧恢复，2026-12-30 11:40 UTC重新编译SDK smoke，退出码0，随后才运行本轮完整验收。未更换SDK、驱动或定制PyTorch。
+- **报错现象**：`mcblasSetWorkspace(handle,nullptr,0)` 返回状态7；首次最大形状测试结束后曾比未预热基线高约199MiB。
+  **直接原因**：SDK不接受该空工作区重置方式；首次内核/BLAS加载开销与未预热基线不可直接比较。
+  **处理方法**：销毁句柄后再trim，按最大形状至少2次稳定预热，SMI和SDK字节双重核验。最终压力回收差0MiB。
+- **报错现象**：本次独立PyTorch烟测命令首次有一处括号语法错误，未运行GPU。
+  **直接原因**：临时验证命令的print括号多写一处。
+  **处理方法**：立即修正，随后5轮实际计算全部通过；不将语法错误计为GPU故障。
+
+## **7. 下一步衔接**
+
+- **已就绪的输出物**：`Gemma4VisionEncoder`、`load_vision_model`、设备端二维RoPE/池化/标准化核函数、编码/独立注意力/内存审计/trim接口、统一六门禁脚本；真实16层视觉输出为BF16设备张量 `[N_soft_tokens,1536]`，27层测试按实际文本hidden_size投影。全部报告保留在 `build/gemma4-step5.1/`，工作日志持续保存在本文件。
+- **下一步计划**：Step 5.2先核实用户给定的后续任务及官方多模态Token插入契约，再连接视觉软Token与现有文本Prefill；运行前加载恢复脚本，先确认GPU基础计算正常。HPCC/Mars因没有SDK而未执行实机验证；27层预训练权重精度未执行；本步同步/重复PV计算开销尚未做吞吐优化。

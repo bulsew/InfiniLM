@@ -189,7 +189,7 @@ Gemma4Config parse(const Json &root) {
         {"attention_chunk_size",12},{"attention_context_left",13},{"attention_context_right",0},
         {"attention_logit_cap",50.0},{"attention_invalid_logits_value",-1e9},{"use_clipped_linears",true},
         {"gradient_clipping",1e10},{"output_proj_dims",1536}});
-    c.has_vision_tower=!c.vision_config.is_null(); c.has_audio_tower=!c.audio_config.is_null();
+    c.has_vision_tower=!c.vision_config.is_null(); if(c.has_vision_tower) c.vision=VisionConfig::from_json(c.vision_config); c.has_audio_tower=!c.audio_config.is_null();
     c.special_token_ids={{"pad_token_id",nullptr},{"bos_token_id",nullptr},{"eos_token_id",nullptr},
         {"boi_token_id",255999},{"eoi_token_id",258882},{"image_token_id",258880},{"video_token_id",258884},
         {"boa_token_id",256000},{"eoa_token_index",258883},{"eoa_token_id",nullptr},{"audio_token_id",258881}};
@@ -207,6 +207,63 @@ Gemma4Config parse(const Json &root) {
 }
 } // namespace
 
+VisionConfig VisionConfig::from_json(const nlohmann::json &j) {
+    VisionConfig v;
+    v.hidden_size=j.value("hidden_size",v.hidden_size);
+    v.intermediate_size=j.value("intermediate_size",v.intermediate_size);
+    v.num_hidden_layers=j.value("num_hidden_layers",v.num_hidden_layers);
+    v.num_attention_heads=j.value("num_attention_heads",v.num_attention_heads);
+    v.num_key_value_heads=j.value("num_key_value_heads",v.num_key_value_heads);
+    v.head_dim=j.value("head_dim",v.head_dim);
+    v.global_head_dim=j.value("global_head_dim",v.head_dim);
+    v.patch_size=j.value("patch_size",v.patch_size);
+    v.pooling_kernel_size=j.value("pooling_kernel_size",v.pooling_kernel_size);
+    v.position_embedding_size=j.value("position_embedding_size",v.position_embedding_size);
+    v.max_position_embeddings=j.value("max_position_embeddings",v.max_position_embeddings);
+    v.default_output_length=j.value("default_output_length",v.default_output_length);
+    v.use_clipped_linears=j.value("use_clipped_linears",v.use_clipped_linears);
+    v.standardize=j.value("standardize",v.standardize);
+    v.attention_bias=j.value("attention_bias",v.attention_bias);
+    v.rms_norm_eps=j.value("rms_norm_eps",v.rms_norm_eps);
+    v.attention_dropout=j.value("attention_dropout",v.attention_dropout);
+    v.initializer_range=j.value("initializer_range",v.initializer_range);
+    v.hidden_activation=j.value("hidden_activation",v.hidden_activation);
+    auto rp=j.value("rope_parameters",nlohmann::json::object());
+    if(!rp.is_null()) {v.rope_theta=rp.value("rope_theta",100.0); v.rope_type=rp.value("rope_type",std::string("axial"));}
+    // HF normalizes the legacy default tag to its class default axial type.
+    if(v.rope_type=="default") v.rope_type="axial";
+    if(v.hidden_size<1||v.intermediate_size<1||v.num_hidden_layers<1||v.num_attention_heads<1||
+       v.num_key_value_heads<1||v.num_attention_heads%v.num_key_value_heads||v.head_dim<4||v.head_dim%4||
+       v.patch_size<1||v.pooling_kernel_size<1||v.position_embedding_size<1||
+       !std::isfinite(v.rms_norm_eps)||v.rms_norm_eps<=0||!std::isfinite(v.rope_theta)||v.rope_theta<=0||
+       v.rope_type!="axial"||v.hidden_activation!="gelu_pytorch_tanh"||v.attention_bias||v.attention_dropout!=0)
+        throw std::runtime_error("unsupported/invalid vision configuration");
+    return v;
+}
+nlohmann::json VisionConfig::to_json() const {
+    nlohmann::json j;
+    j["hidden_size"]=hidden_size;
+    j["intermediate_size"]=intermediate_size;
+    j["num_hidden_layers"]=num_hidden_layers;
+    j["num_attention_heads"]=num_attention_heads;
+    j["num_key_value_heads"]=num_key_value_heads;
+    j["head_dim"]=head_dim;
+    j["global_head_dim"]=global_head_dim;
+    j["patch_size"]=patch_size;
+    j["pooling_kernel_size"]=pooling_kernel_size;
+    j["position_embedding_size"]=position_embedding_size;
+    j["max_position_embeddings"]=max_position_embeddings;
+    j["default_output_length"]=default_output_length;
+    j["use_clipped_linears"]=use_clipped_linears;
+    j["standardize"]=standardize;
+    j["attention_bias"]=attention_bias;
+    j["rms_norm_eps"]=rms_norm_eps;
+    j["attention_dropout"]=attention_dropout;
+    j["initializer_range"]=initializer_range;
+    j["hidden_activation"]=hidden_activation;
+    j["rope_parameters"]={{"rope_type",rope_type},{"rope_theta",rope_theta}};
+    return j;
+}
 nlohmann::json LayerSpec::to_json() const {
     nlohmann::json j;
 #define FIELD(name) j[#name]=name
@@ -234,6 +291,7 @@ nlohmann::json Gemma4Config::to_json() const {
     FIELD(tie_word_embeddings); FIELD(hidden_activation); FIELD(rms_norm_eps);
     j["final_logit_softcapping"]=final_logit_softcapping ? nlohmann::json(*final_logit_softcapping) : nlohmann::json(nullptr);
     j["use_bidirectional_attention"]=use_bidirectional_attention ? nlohmann::json(*use_bidirectional_attention) : nlohmann::json(nullptr);
+    j["vision_spec"]=vision ? vision->to_json() : nlohmann::json(nullptr);
     FIELD(has_vision_tower); FIELD(has_audio_tower); FIELD(text_config); FIELD(vision_config); FIELD(audio_config);
     FIELD(special_token_ids); FIELD(text_token_ids); FIELD(effective_token_ids); FIELD(raw_config);
 #undef FIELD

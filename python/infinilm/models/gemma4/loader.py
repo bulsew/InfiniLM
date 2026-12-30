@@ -41,3 +41,34 @@ def load_model(model_dir, max_seq_len=512):
     audit['tied_lm_head_alias'] = config['tie_word_embeddings']
     print('GEMMA4_WEIGHT_RESIDENCY', json.dumps(audit), flush=True)
     return model, audit
+
+
+def load_vision_model(model_dir, tensors=None):
+    """Independent vision tower; default text loader retains its text-only contract.
+
+    Optional tensors is a CPU BF16 mapping for deterministic architecture tests.
+    Every tensor is copied once by address; scalar buffers expand to shape [1].
+    """
+    model_dir = Path(model_dir)
+    model = _infinilm.Gemma4VisionEncoder(str(model_dir/'config.json'))
+    expected = model.expected_weights()
+    def copy(name, tensor):
+        if tensor.device.type != 'cpu' or tensor.dtype != torch.bfloat16:
+            raise TypeError(f'Expected CPU BF16 load source: {name}')
+        tensor = tensor.contiguous().reshape(expected[name])
+        model.allocate_weight_on_device(name, list(tensor.shape))
+        model.copy_weight_slice_h2d(name, tensor.data_ptr(), 0, tensor.numel()*2)
+    if tensors is not None:
+        if set(tensors) != set(expected):
+            raise ValueError('vision tensor keys differ from native expected weights')
+        for name in expected:
+            copy(name, tensors[name])
+    else:
+        with safe_open(str(model_dir/'model.safetensors'), framework='pt', device='cpu') as archive:
+            missing=set(expected)-set(archive.keys())
+            if missing: raise ValueError(f'Missing vision checkpoint tensors: {sorted(missing)}')
+            for name in expected:
+                copy(name, archive.get_tensor(name))
+    audit=model.audit()
+    assert audit['weights']['cpu_tensors'] == 0
+    return model, audit

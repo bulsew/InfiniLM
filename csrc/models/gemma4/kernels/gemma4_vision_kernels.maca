@@ -1,0 +1,295 @@
+#include "gemma4_vision_kernels.h"
+#include <algorithm>
+#include <cmath>
+namespace gemma4 {
+namespace {
+constexpr int B = 256;
+unsigned grid(size_t n) { return std::min<size_t>((n + B - 1) / B, 4096); }
+__global__ void cast_rows_k(const float *x, gemma4_bf16 *y, int rows, int cols, int input_stride, int output_stride) {
+    for (size_t i = size_t(blockIdx.x) * B + threadIdx.x; i < size_t(rows) * cols; i += size_t(B) * gridDim.x) {
+        y[(i / cols) * output_stride + i % cols] = f32_to_bf16(x[(i / cols) * input_stride + i % cols]);
+    }
+}
+__global__ void pixels_k(const float *x, gemma4_bf16 *y, size_t n) {
+    for (size_t i = size_t(blockIdx.x) * B + threadIdx.x; i < n; i += size_t(B) * gridDim.x) {
+        y[i] = f32_to_bf16(2.f * (x[i] - .5f));
+    }
+}
+__global__ void position_k(gemma4_bf16 *x, const gemma4_bf16 *table, const int32_t *p, int N, int H, int P) {
+    for (size_t i = size_t(blockIdx.x) * B + threadIdx.x; i < size_t(N) * H; i += size_t(B) * gridDim.x) {
+        int t = i / H, d = i % H, px = p[2 * t], py = p[2 * t + 1];
+        if (px < 0 || py < 0 || px >= P || py >= P) {
+            x[i] = f32_to_bf16(0);
+            continue;
+        }
+        float pos = bf16_to_f32(f32_to_bf16(bf16_to_f32(table[size_t(px) * H + d]) + bf16_to_f32(table[(size_t(P) + py) * H + d])));
+        x[i] = f32_to_bf16(bf16_to_f32(x[i]) + pos);
+    }
+}
+__global__ void rope_k(const gemma4_bf16 *x, gemma4_bf16 *y, const int32_t *p, int N, int heads, int D, const float *inverse_freq) {
+    for (size_t i = size_t(blockIdx.x) * B + threadIdx.x; i < size_t(N) * heads * D; i += size_t(B) * gridDim.x) {
+        int d = i % D, t = i / (heads * D), axis = d / (D / 2), local = d % (D / 2), half = D / 4;
+        float freq = inverse_freq[local % half];
+        float angle = float(p[2 * t + axis]) * freq;
+        float c = bf16_to_f32(f32_to_bf16(cosf(angle))), s = bf16_to_f32(f32_to_bf16(sinf(angle)));
+        int paired = axis * (D / 2) + (local + half) % (D / 2);
+        float a = bf16_to_f32(x[i]), b = bf16_to_f32(x[i - d + paired]);
+        if (local < half) {
+            b = -b;
+        }
+        a = bf16_to_f32(f32_to_bf16(a * c));
+        b = bf16_to_f32(f32_to_bf16(b * s));
+        y[i] = f32_to_bf16(a + b);
+    }
+}
+__device__ float masked(float v, int q, int k, const int32_t *p) {
+    bool valid = p[2 * q] >= 0 && p[2 * q + 1] >= 0 && p[2 * k] >= 0 && p[2 * k + 1] >= 0;
+    return valid ? bf16_to_f32(f32_to_bf16(v)) : -INFINITY;
+}
+__global__ void expand_scores_k(float *scores, int S) {
+    float *out = scores + size_t(blockIdx.x) * S;
+    auto in = reinterpret_cast<gemma4_bf16 *>(out);
+    // Reverse tiles prevent FP32 stores from overwriting unread BF16 scores.
+    for (int base = ((S + B - 1) / B - 1) * B; base >= 0; base -= B) {
+        int j = base + threadIdx.x;
+        float value = j < S ? bf16_to_f32(in[j]) : 0;
+        __syncthreads();
+        if (j < S) {
+            out[j] = value;
+        }
+        __syncthreads();
+    }
+}
+__global__ void softmax_k(float *scores, int T, int S, int start, const int32_t *p) {
+    int row = blockIdx.x, tid = threadIdx.x, q = start + row % T;
+    float *in = scores + size_t(row) * S;
+    __shared__ float scratch[B];
+    // Short FP32 rows follow MACA's vectorized 64-lane lane-local order;
+    // all block-wide reductions still use an explicit 256-thread shared tree.
+    const int lanes = S >= 512 && S <= 1024 ? kMetaXWavefrontSize : B;
+    int ilp = lanes == kMetaXWavefrontSize ? (S % 4 == 0 ? 4 : (S % 2 == 0 ? 2 : 1)) : 1;
+    float m = -INFINITY;
+    if (tid < lanes) {
+        for (int base = tid * ilp; base < S; base += lanes * ilp) {
+            for (int k = 0; k < ilp && base + k < S; ++k) {
+                m = fmaxf(m, masked(in[base + k], q, base + k, p));
+            }
+        }
+    }
+    scratch[tid] = m;
+    __syncthreads();
+    for (int k = B / 2; k; k /= 2) {
+        if (tid < k) {
+            scratch[tid] = fmaxf(scratch[tid], scratch[tid + k]);
+        }
+        __syncthreads();
+    }
+    m = scratch[0];
+    float sum = 0;
+    if (S > 1024) {
+        // MACA uses four groups for medium rows and eight for long rows,
+        // vector width four, then an ordered sum of the group totals.
+        // Eight logical Wavefront-64 groups use only B=256 physical threads.
+        __shared__ float grouped[8 * kMetaXWavefrontSize];
+        const int groups = S <= 2048 ? 4 : 8, logical_width = groups * kMetaXWavefrontSize;
+        for (int logical = tid; logical < logical_width; logical += B) {
+            float local = 0;
+            if (isfinite(m)) {
+                for (int base = logical * 4; base < S; base += logical_width * 4) {
+                    for (int k = 0; k < 4 && base + k < S; ++k) {
+                        local += __expf(masked(in[base + k], q, base + k, p) - m);
+                    }
+                }
+            }
+            // The installed PyTorch binary uses descending XOR arithmetic
+            // within each group (verified against FP32 outputs), even where
+            // the installed header also contains a hardware-add specialization.
+            grouped[logical] = local;
+        }
+        __syncthreads();
+        for (int step = kMetaXWavefrontSize / 2; step; step /= 2) {
+            for (int logical = tid; logical < logical_width; logical += B) {
+                if (logical % kMetaXWavefrontSize < step) {
+                    grouped[logical] += grouped[logical + step];
+                }
+            }
+            __syncthreads();
+        }
+        if (tid == 0) {
+            float total = grouped[0];
+            for (int group = 1; group < groups; ++group) {
+                total += grouped[group * kMetaXWavefrontSize];
+            }
+            scratch[0] = total;
+        }
+        __syncthreads();
+    } else {
+        if (isfinite(m) && tid < lanes) {
+            for (int base = tid * ilp; base < S; base += lanes * ilp) {
+                for (int k = 0; k < ilp && base + k < S; ++k) {
+                    sum += __expf(masked(in[base + k], q, base + k, p) - m);
+                }
+            }
+        }
+        __syncthreads();
+        scratch[tid] = sum;
+        __syncthreads();
+        for (int k = B / 2; k; k /= 2) {
+            if (tid < k) {
+                scratch[tid] += scratch[tid + k];
+            }
+            __syncthreads();
+        }
+    }
+    sum = scratch[0];
+#if defined(USE_HPCC_MARS) || defined(__HPCC__)
+    float inverse = sum > 0 ? 1.f / sum : 0;
+#else
+    float inverse = sum > 0 ? __builtin_mxc_rcpf(sum) : 0;
+#endif
+    auto out = reinterpret_cast<gemma4_bf16 *>(in);
+    for (int base = 0; base < S; base += B) {
+        int j = base + tid;
+        float prob = 0;
+        if (j < S && isfinite(m) && sum > 0) {
+            prob = __expf(masked(in[j], q, j, p) - m) * inverse;
+        }
+        __syncthreads();
+        if (j < S) {
+            out[j] = f32_to_bf16(prob);
+        }
+        __syncthreads();
+    }
+}
+__global__ void pack_probs_k(gemma4_bf16 *scores, int S, int begin, int end) {
+    size_t n = size_t(end - begin) * S;
+    for (size_t i = size_t(blockIdx.x) * B + threadIdx.x; i < n; i += size_t(B) * gridDim.x) {
+        int row = begin + i / S, col = i % S;
+        scores[size_t(row) * S + col] = scores[size_t(row) * 2 * S + col];
+    }
+}
+__global__ void map_k(const int32_t *p, int32_t *map, int N, int width, int L, int k) {
+    for (int t = blockIdx.x * B + threadIdx.x; t < N; t += B * gridDim.x) {
+        int x = p[2 * t], y = p[2 * t + 1];
+        if (x < 0 || y < 0 || x >= width) {
+            continue;
+        }
+        int out = x / k + (width / k) * (y / k);
+        if (out < L) {
+            map[out * k * k + (y % k) * k + x % k] = t;
+        }
+    }
+}
+__global__ void pool_k(const gemma4_bf16 *x, const int32_t *map, float *y, int L, int H, int k) {
+    for (size_t i = size_t(blockIdx.x) * B + threadIdx.x; i < size_t(L) * H; i += size_t(B) * gridDim.x) {
+        int out = i / H, d = i % H;
+        float sum = 0;
+        for (int j = 0; j < k * k; ++j) {
+            int t = map[out * k * k + j];
+            if (t >= 0) {
+                sum += bf16_to_f32(x[size_t(t) * H + d]) * (1.f / float(k * k));
+            }
+        }
+        // Official pool rounds the FP32 weighted sum to the working BF16 dtype
+        // before upcasting and multiplying by sqrt(H).
+        y[i] = bf16_to_f32(f32_to_bf16(sum)) * sqrtf(float(H));
+    }
+}
+__global__ void gemma4_vision_standardize_bf16_kernel(const float *x, const gemma4_bf16 *bias, const gemma4_bf16 *scale, gemma4_bf16 *y, size_t n, int H) {
+    for (size_t i = size_t(blockIdx.x) * B + threadIdx.x; i < n; i += size_t(B) * gridDim.x) {
+        float a = x[i];
+        if (bias) {
+            a = (a - bf16_to_f32(bias[i % H])) * bf16_to_f32(scale[i % H]);
+        }
+        y[i] = f32_to_bf16(a);
+    }
+}
+} // namespace
+void vision_cast_rows(const float *x, gemma4_bf16 *y, int rows, int cols, int input_stride, int output_stride, gemma4Stream_t stream) {
+    cast_rows_k<<<grid(size_t(rows) * cols), B, 0, stream>>>(x, y, rows, cols, input_stride, output_stride);
+    GEMMA4_CHECK_KERNEL_LAUNCH(stream, "vision FP32 accumulator output rounding");
+    if (gemma4StreamSynchronize(stream) != 0) {
+        throw std::runtime_error("vision accumulator completion failed");
+    }
+}
+void vision_pixels(const float *x, gemma4_bf16 *y, size_t n, gemma4Stream_t s) {
+    pixels_k<<<grid(n), B, 0, s>>>(x, y, n);
+    GEMMA4_CHECK_KERNEL_LAUNCH(s, "vision pixel scaling");
+    if (gemma4StreamSynchronize(s) != 0) {
+        throw std::runtime_error("vision kernel completion failed");
+    }
+}
+void vision_position(gemma4_bf16 *x, const gemma4_bf16 *w, const int32_t *p, int N, int H, int P, gemma4Stream_t s) {
+    position_k<<<grid(size_t(N) * H), B, 0, s>>>(x, w, p, N, H, P);
+    GEMMA4_CHECK_KERNEL_LAUNCH(s, "vision position lookup");
+    if (gemma4StreamSynchronize(s) != 0) {
+        throw std::runtime_error("vision kernel completion failed");
+    }
+}
+void vision_rope(const gemma4_bf16 *x, gemma4_bf16 *y, const int32_t *p, int N, int H, int D, const float *inverse_freq, gemma4Stream_t s) {
+    if (D < 4 || D % 4) {
+        throw std::runtime_error("vision rotary head dimension must be divisible by four");
+    }
+    rope_k<<<grid(size_t(N) * H * D), B, 0, s>>>(x, y, p, N, H, D, inverse_freq);
+    GEMMA4_CHECK_KERNEL_LAUNCH(s, "vision axial rotary");
+    if (gemma4StreamSynchronize(s) != 0) {
+        throw std::runtime_error("vision kernel completion failed");
+    }
+}
+void vision_expand_scores(float *scores, int rows, int S, gemma4Stream_t stream) {
+    expand_scores_k<<<rows, B, 0, stream>>>(scores, S);
+    GEMMA4_CHECK_KERNEL_LAUNCH(stream, "vision BF16 QK to FP32 workspace");
+    if (gemma4StreamSynchronize(stream) != 0) {
+        throw std::runtime_error("vision kernel completion failed");
+    }
+}
+void vision_mask_softmax(float *x, int heads, int T, int S, const int32_t *p, gemma4Stream_t s) {
+    softmax_k<<<heads * T, B, 0, s>>>(x, T, S, 0, p);
+    GEMMA4_CHECK_KERNEL_LAUNCH(s, "vision bidirectional softmax");
+    if (gemma4StreamSynchronize(s) != 0) {
+        throw std::runtime_error("vision kernel completion failed");
+    }
+}
+// start is deliberately separate from the public full-row helper above.
+void vision_mask_softmax_chunk(float *x, int heads, int T, int S, int start, const int32_t *p, gemma4Stream_t s) {
+    softmax_k<<<heads * T, B, 0, s>>>(x, T, S, start, p);
+    GEMMA4_CHECK_KERNEL_LAUNCH(s, "vision bidirectional chunk softmax");
+    if (gemma4StreamSynchronize(s) != 0) {
+        throw std::runtime_error("vision kernel completion failed");
+    }
+}
+void vision_pack_probs(gemma4_bf16 *scores, int T, int S, gemma4Stream_t stream) {
+    // Each pass writes below the unread source range. Stream ordering between
+    // doubling row ranges provides the required global dependency without
+    // allocating a second probability tensor.
+    for (int begin = 1; begin < T; begin *= 2) {
+        int end = std::min(T, 2 * begin);
+        pack_probs_k<<<grid(size_t(end - begin) * S), B, 0, stream>>>(scores, S, begin, end);
+        GEMMA4_CHECK_KERNEL_LAUNCH(stream, "vision in-place packed probabilities");
+        if (gemma4StreamSynchronize(stream) != 0) {
+            throw std::runtime_error("vision kernel completion failed");
+        }
+    }
+}
+void vision_pool_map(const int32_t *p, int32_t *map, int N, int width, int L, int k, gemma4Stream_t s) {
+    map_k<<<grid(N), B, 0, s>>>(p, map, N, width, L, k);
+    GEMMA4_CHECK_KERNEL_LAUNCH(s, "vision spatial pooling map");
+    if (gemma4StreamSynchronize(s) != 0) {
+        throw std::runtime_error("vision kernel completion failed");
+    }
+}
+void vision_pool(const gemma4_bf16 *x, const int32_t *map, float *y, int L, int H, int k, gemma4Stream_t s) {
+    pool_k<<<grid(size_t(L) * H), B, 0, s>>>(x, map, y, L, H, k);
+    GEMMA4_CHECK_KERNEL_LAUNCH(s, "vision spatial pooling");
+    if (gemma4StreamSynchronize(s) != 0) {
+        throw std::runtime_error("vision kernel completion failed");
+    }
+}
+void vision_standardize(const float *x, const gemma4_bf16 *b, const gemma4_bf16 *a, gemma4_bf16 *y, size_t n, int H, gemma4Stream_t s) {
+    gemma4_vision_standardize_bf16_kernel<<<grid(n), B, 0, s>>>(x, b, a, y, n, H);
+    GEMMA4_CHECK_KERNEL_LAUNCH(s, "vision standardization");
+    if (gemma4StreamSynchronize(s) != 0) {
+        throw std::runtime_error("vision kernel completion failed");
+    }
+}
+} // namespace gemma4

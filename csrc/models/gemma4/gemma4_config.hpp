@@ -33,7 +33,21 @@ struct LayerSpec {
     nlohmann::json to_json() const;
 };
 
+struct VisionConfig {
+    int hidden_size=768, intermediate_size=3072, num_hidden_layers=16;
+    int num_attention_heads=12, num_key_value_heads=12, head_dim=64;
+    int patch_size=16, pooling_kernel_size=3, position_embedding_size=10240;
+    int global_head_dim=64;
+    int max_position_embeddings=131072, default_output_length=280;
+    bool use_clipped_linears=false, standardize=false, attention_bias=false;
+    double rms_norm_eps=1e-6, rope_theta=100, attention_dropout=0, initializer_range=.02;
+    std::string hidden_activation="gelu_pytorch_tanh", rope_type="axial";
+    static VisionConfig from_json(const nlohmann::json &);
+    nlohmann::json to_json() const;
+};
 struct Gemma4Config {
+    std::optional<VisionConfig> vision;
+
     int hidden_size = 0, vocab_size = 0, num_hidden_layers = 0;
     int intermediate_size = 0, max_position_embeddings = 0;
     int num_attention_heads = 0, num_key_value_heads = 0, head_dim = 0, global_head_dim = 0;
