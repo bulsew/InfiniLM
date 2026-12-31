@@ -1,18 +1,19 @@
 #ifdef GEMMA4_WITH_METAX
 #include "gemma4_for_causal_lm.hpp"
-#include "runtime/runtime.hpp"
 #include "global_state/forward_context.hpp"
+#include "runtime/runtime.hpp"
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 namespace py = pybind11;
 namespace {
-template<class F> nlohmann::json memory_snapshot(gemma4::StrictDecoder &d,F f) {
+template <class F>
+nlohmann::json memory_snapshot(gemma4::StrictDecoder &d, F f) {
     py::gil_scoped_release release;
     std::lock_guard<std::recursive_mutex> lock(d.execution_mutex);
     return f();
 }
-}
-void bind_gemma4_model_memory(py::class_<gemma4::Gemma4ForCausalLM,std::shared_ptr<gemma4::Gemma4ForCausalLM>> &);
+} // namespace
+void bind_gemma4_model_memory(py::class_<gemma4::Gemma4ForCausalLM, std::shared_ptr<gemma4::Gemma4ForCausalLM>> &);
 void bind_gemma4_decoder(py::module_ &m) {
     m.def("gemma4_factory_registered", [] { return infinilm::models::get_causal_lm_model_map().count("gemma4") == 1; });
     m.def("gemma4_factory_smoke", [](const std::string &path) {
@@ -26,7 +27,7 @@ void bind_gemma4_decoder(py::module_ &m) {
         }
         return model->state_dict_keys().size();
     });
-    auto model_class=py::class_<gemma4::Gemma4ForCausalLM, std::shared_ptr<gemma4::Gemma4ForCausalLM>>(m, "Gemma4ForCausalLM");
+    auto model_class = py::class_<gemma4::Gemma4ForCausalLM, std::shared_ptr<gemma4::Gemma4ForCausalLM>>(m, "Gemma4ForCausalLM");
     model_class
         .def(py::init<const std::string &, int, bool>(), py::arg("config_path"), py::arg("max_seq_len") = 512, py::arg("metadata_only") = false)
         .def("expected_weights", [](gemma4::Gemma4ForCausalLM &m) { return m.require_decoder()->weights.expected; })
@@ -40,21 +41,31 @@ void bind_gemma4_decoder(py::module_ &m) {
         .def("generate", &gemma4::Gemma4ForCausalLM::generate, py::arg("ids"), py::arg("max_new_tokens") = 16, py::arg("eos_token_ids") = std::vector<int64_t>{}, py::arg("audio_features") = 0, py::call_guard<py::gil_scoped_release>())
         .def("probe_views", [](gemma4::Gemma4ForCausalLM &m) {py::dict d;for(auto&[n,t]:m.require_decoder()->probes){d[py::str(n)]=py::make_tuple(reinterpret_cast<uintptr_t>(t.data),t.shape);
 }return d; })
-        .def("attention_workspace_audit", [](gemma4::Gemma4ForCausalLM &m) { return py::module_::import("json").attr("loads")(memory_snapshot(*m.require_decoder(),[&]{return m.require_decoder()->eager_attention->audit();}).dump()); })
-        .def("cache_audit", [](gemma4::Gemma4ForCausalLM &m) { return py::module_::import("json").attr("loads")(memory_snapshot(*m.require_decoder(),[&]{return m.require_decoder()->kv_cache?m.require_decoder()->kv_cache->audit():nlohmann::json{{"active",false},{"max_cache_len",0}};}).dump()); })
-        .def("reset_cursor_only", [](gemma4::Gemma4ForCausalLM &m) { m.require_decoder()->reset_cursor_only(); })
+        .def("attention_workspace_audit", [](gemma4::Gemma4ForCausalLM &m) { return py::module_::import("json").attr("loads")(memory_snapshot(*m.require_decoder(), [&] { return m.require_decoder()->eager_attention->audit(); }).dump()); })
+        .def("cache_audit", [](gemma4::Gemma4ForCausalLM &m) { return py::module_::import("json").attr("loads")(memory_snapshot(*m.require_decoder(), [&] { return m.require_decoder()->kv_cache ? m.require_decoder()->kv_cache->audit() : nlohmann::json{{"active", false}, {"max_cache_len", 0}}; }).dump()); })
+        .def("reset_cursor_only", [](gemma4::Gemma4ForCausalLM &m) { m.clear_multimodal_request(); m.require_decoder()->reset_cursor_only(); })
         .def("set_linear_reference", [](gemma4::Gemma4ForCausalLM &m, bool yes) { m.require_decoder()->set_linear_reference(yes); })
         .def("cache_pointer_audit", [](gemma4::Gemma4ForCausalLM &m) {py::list rows;auto audit=memory_snapshot(*m.require_decoder(),[&]{return m.require_decoder()->kv_cache?m.require_decoder()->kv_cache->audit():nlohmann::json{{"layers",nlohmann::json::array()}};});for(auto&r:audit["layers"]){py::dict d;d["layer"]=r["layer_idx"].get<int>();d["source"]=r["source"].get<int>();d["owns_kv"]=r["owns_kv"].get<bool>();d["k_ptr"]=r["k_ptr"].get<uintptr_t>();d["v_ptr"]=r["v_ptr"].get<uintptr_t>();rows.append(d);}return rows; })
         .def("decode_copy_audit", [](gemma4::Gemma4ForCausalLM &m) {py::dict d;d["d2h_bytes"]=m.hot_d2h_bytes;d["d2h_calls"]=m.hot_d2h_calls;return d; })
         .def("attention_test", [](gemma4::Gemma4ForCausalLM &m, int layer, uintptr_t x, int T) {auto&s=m.require_decoder()->config.layer_specs.at(layer);return reinterpret_cast<uintptr_t>(m.require_decoder()->attention(s,reinterpret_cast<gemma4_bf16*>(x),T,0)); });
-    model_class.def("forward_audio_request",[](gemma4::Gemma4ForCausalLM&m,uintptr_t ids,int T,uintptr_t features){
+    model_class.def("forward_audio_request", [](gemma4::Gemma4ForCausalLM &m, uintptr_t ids, int T, uintptr_t features) {
         infinilm::InfinilmModel::Input input;
         auto device=infinilm::runtime::Device{infinilm::runtime::Device::Type::kMetax,0};
         input.input_ids=infinilm::runtime::Tensor::from_blob(reinterpret_cast<void*>(ids),{1,size_t(T)},infinilm::runtime::DataType::kInt64,device);
-        if(features)input.gemma4_audio_features=infinilm::runtime::Tensor::from_blob(reinterpret_cast<void*>(features),{1,1,128},infinilm::runtime::DataType::kFloat32,device);
+        if(features){input.gemma4_audio_features=infinilm::runtime::Tensor::from_blob(reinterpret_cast<void*>(features),{1,1,128},infinilm::runtime::DataType::kFloat32,device);
+}
         infinilm::global_state::ForwardContext context;
-        (void)m.forward(input,context);
-    },py::arg("input_ids"),py::arg("length"),py::arg("audio_features")=0);
+        (void)m.forward(input,context); }, py::arg("input_ids"), py::arg("length"), py::arg("audio_features") = 0);
+    model_class.def("initialize_multimodal", &gemma4::Gemma4ForCausalLM::initialize_multimodal)
+        .def("multimodal_expected_weights", &gemma4::Gemma4ForCausalLM::multimodal_expected_weights)
+        .def("allocate_multimodal_weight", &gemma4::Gemma4ForCausalLM::allocate_multimodal_weight)
+        .def("copy_multimodal_weight", &gemma4::Gemma4ForCausalLM::copy_multimodal_weight)
+        .def("multimodal_audit", [](gemma4::Gemma4ForCausalLM &m) { return py::module_::import("json").attr("loads")(m.multimodal_audit().dump()); })
+        .def("prefill_multimodal", &gemma4::Gemma4ForCausalLM::prefill_multimodal, py::arg("ids"), py::arg("mm_types"), py::arg("images"), py::arg("audios"), py::call_guard<py::gil_scoped_release>())
+        .def("decode_multimodal", &gemma4::Gemma4ForCausalLM::decode_multimodal, py::arg("max_new_tokens"), py::arg("eos_token_ids") = std::vector<int64_t>{}, py::arg("record_trace") = false, py::call_guard<py::gil_scoped_release>())
+        .def("generate_multimodal", &gemma4::Gemma4ForCausalLM::generate_multimodal, py::arg("ids"), py::arg("mm_types"), py::arg("images"), py::arg("audios"), py::arg("max_new_tokens"), py::arg("eos_token_ids") = std::vector<int64_t>{}, py::call_guard<py::gil_scoped_release>())
+        .def("generation_trace_views", [](gemma4::Gemma4ForCausalLM &m) {std::vector<std::pair<uintptr_t,size_t>>out;for(auto&b:m.generation_trace){out.emplace_back(reinterpret_cast<uintptr_t>(b->data),b->bytes);
+}return out; });
     bind_gemma4_model_memory(model_class);
 }
 #endif

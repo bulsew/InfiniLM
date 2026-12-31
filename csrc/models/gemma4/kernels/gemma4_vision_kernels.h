@@ -1,6 +1,7 @@
 #pragma once
 #include "gemma4_common_kernels.h"
 namespace gemma4 {
+void vision_pack_reference_key(const gemma4_bf16 *, gemma4_bf16 *, int, int, int, gemma4Stream_t);
 void vision_cast_rows(const float *, gemma4_bf16 *, int, int, int, int, gemma4Stream_t);
 void vision_pixels(const float *, gemma4_bf16 *, size_t, gemma4Stream_t);
 void vision_position(gemma4_bf16 *, const gemma4_bf16 *, const int32_t *, int, int, int, gemma4Stream_t);

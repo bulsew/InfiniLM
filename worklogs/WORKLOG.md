@@ -17,6 +17,7 @@
 | Step 4.3 | 已完成 | 1322f65 |
 | Step 5.1 | 已完成 | 5bd6736 |
 | Step 5.2 | 已完成 | 84f002b |
+| Step 5.3 | 已完成 | 本提交（待回填） |
 
 ---
 
@@ -3584,3 +3585,435 @@ A_E2E_02 按官方默认的 128 采样点倍数补齐到 40064 点，因此物�
 
 - **已就绪的输出物**：可独立加载和执行的 `Gemma4AudioEncoder`、`load_audio_model`、独立音频前端、音频请求双重拒绝、音频缓存及调用计数、公式/边界/精度测试、统一验收入口，以及本步实际报告。
 - **下一步计划**：按下一条正式 Step 指令接入多模态请求；首先复核本步六项门禁、真实配置、权重路径和显存基线，再实现音频软 Token 与文本输入的实际合并。当前不宣称该合并已实现；视觉与音频在同一请求中的交替/联合编码尚未执行，接入时需同时复核 SDK 工作区交互。
+
+---
+
+# **工作日志：Step 5.3 — GPU Scatter、PLE 重映射、复合掩码与图文音端到端融合**
+
+## **1. 基本信息**
+
+| 字段 | 内容 |
+| ---- | -------------------------------------- |
+| 所属阶段 | Phase 5（对应里程碑 M12–M13） |
+| 执行状态 | 已完成；最终六项门禁 PASS；保留开发期失败记录及其验证范围 |
+| 运行环境 | x86_64 / MetaX C550，板上 65536 MiB、SDK 可见 65120 MiB、Wavefront 64（每组64线程） / MACA 3.10.2.6 / Python 3.12.11 / mxcc 1.0.0（a4e493749b），`-x maca` / PyTorch 2.10.0+metax3.10.2.6 / Transformers 5.24.1 / ABI=1 |
+| 前置依赖 | Step 5.2（确认已满足；源码 84f002b，目录回填 53304d0）；保留全部已验收模块 |
+
+## **2. 这一步干了什么（目标与结果摘要）**
+
+- GPU 是执行本步并行计算的图形处理器；BF16 是16位浮点数格式，FP32 是32位浮点数格式。新增 GPU 设备到设备行覆写（D2D Scatter）和逐层嵌入（PLE）ID 重映射核函数，执行 `Embed → Scatter → PLE → Decoder`。Scatter 是按设备索引将视觉/音频特征写入主嵌入指定行的程序。
+- 实查并复现当前官方掩码：E2B/E4B 为纯因果；31B/26B-A4B 仅滑窗层启用同图可见性扩展；全局层始终因果。Ring Cache 是按固定槽位循环保存键和值矩阵（K/V）的设备缓存。四配置的 64 个掩码矩阵和 32 个 Ring 检查全部一致。
+- 实际装载 540 文本、659 视觉、752 音频，共 1951 个活跃权重到 metax:0；另 60 个共享层冗余张量按官方契约跳过，2011 项完整闭合。Token 是模型处理的离散序列元素，ID 是词表中的整数编号。29 组编码阶段设备到主机（D2H）总字节为 0，Decode 共回传 3760 B，即 470 个 Token、每个 8 B；Decode 编码器调用增量全部为 0。
+- 完成真实视觉 22 题，全部首步余弦大于 0.9999、严格匹配 18/22；音频 5/5、长音频 24/24 Token、图音正反序各 16/16 Token；完成两组 26 轮和完整历史回归。
+- 若缺少本步，多模态输入不能进入现有纯文本原生生成入口；无 Scatter 会把占位符当普通词嵌入，无 PLE 重映射会读取错误身份嵌入，无正确复合掩码会出现未来图块可见性错误。后续端到端精度和显存压测因此不能按当前门禁通过。
+
+## **3. 具体怎么干的（按执行顺序逐项记录）**
+
+### **3.1 环境、原始状态与官方实现核查**
+
+- **目的**：先确认 GPU 可计算、保持定制 PyTorch，并确定当前安装的官方代码行为。本文 HF 指当前安装的 Transformers 官方模型实现。
+- **执行命令**：远端命令均先执行以下恢复入口；未把 SSH 密码、私钥或 Token 写入任何仓库文件。
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  git status --short
+  git rev-parse HEAD
+  mx-smi
+  python3 -c 'import torch,transformers,sys; print(sys.version); print(torch.__version__); print(transformers.__version__); print(int(torch._C._GLIBCXX_USE_CXX11_ABI))'
+  mxcc --version
+  sed -n '1593,1855p' /opt/conda/lib/python3.12/site-packages/transformers/models/gemma4/modeling_gemma4.py
+  sed -n '2143,2502p' /opt/conda/lib/python3.12/site-packages/transformers/models/gemma4/modeling_gemma4.py
+  sed -n '90,129p' /opt/conda/lib/python3.12/site-packages/transformers/masking_utils.py
+  python3 -u scripts/gemma4/generate_step5_3_reference.py > build/gemma4-step5.3/reference.log 2>&1
+  ```
+
+- **涉及文件与改动说明**：新建官方参考生成脚本；`reference.json`、`reference.safetensors` 和原始终端记录保存在忽略的 `build/gemma4-step5.3/`，不提交模型或测试输出。官方模型始终为未修改的 eager BF16 实现；eager 表示显式执行注意力矩阵计算的官方路径。
+- **关键参数与决策依据**：基线 `860 MiB`；Torch ABI（C++库二进制接口选项）实测 1；`GEMMA4_SYNC_DEBUG=0`；固定随机种子 20260404、8 个 CPU 线程、禁用 TF32、确定性算法；29 组官方参考真实运行，已有 27 组 Token 序列与旧 Golden 完全一致。Golden 是已保存的官方推理参考结果文件。参考行数据 SHA-256 为 `1c53cfd95ecf7a4f91a039b9eb704008f3e11144f8e90ccd2698c3ab07ccafed`。包安装使用 `--no-build-isolation --no-deps`，未替换定制 PyTorch。
+
+官方源码核查位置如下，行号对应本机 Transformers 5.24.1：
+
+| 程序/函数 | 实际文件与行号 | 核查结论 |
+| --- | --- | --- |
+| get_placeholder_mask | modeling_gemma4.py:2275–2318 | 按占位 ID 确定图像、音频、视频位置。 |
+| Gemma4Model.forward | modeling_gemma4.py:2320–2502 | 占位位置主嵌入先使用 PAD；数量校验后覆写特征；图像/音频按各自位置 Scatter。 |
+| get_per_layer_inputs | modeling_gemma4.py:1705–1749 | PLE 身份输入使用已处理的 ID，图像/音频/视频占位映射 PAD=0。 |
+| project_per_layer_inputs | modeling_gemma4.py:1751–1784 | 上下文投影读取 Scatter 后主嵌入，再归一化并与身份 PLE 合并。 |
+| 共享层裁剪 | modeling_gemma4.py:1667–1684、1786–1841 | logits_to_keep=1 且未要求完整中间输出时，共享层仅计算最后一个查询。 |
+| create_masks_for_vision_model | modeling_gemma4.py:2143–2203 | 全局层为因果；滑窗层扩展同图可见性。 |
+| get_block_sequence_ids_for_mask | modeling_gemma4.py:2206–2215 | mm_type 为 1/2 的连续段形成图组。 |
+| sliding_window_overlay / blockwise_overlay | masking_utils.py:90–99、114–129 | 同图扩展后仍保留 k > q-W 的过去边界，没有额外未来距离上界。 |
+
+
+精确可见性使用绝对位置 `q,k`：全局层 `k<=q`；启用 vision 的滑窗层为 `(k<=q OR same_positive_image_group) AND k>q-W`。E2B/E4B 的配置值为 `None`，因此不启用同图双向；31B/26B-A4B 配置值为 `vision`。这与任务中将 E2B 默认视为同图双向的描述不同，按任务要求的“官方实测为唯一标准”实施，没有修改配置或权重。
+
+真实输入标记 `<boi>=255999`、`<eoi>=258882`、`<boa>=256000`、`<eoa>=258883` 的 mm_type 均为 0；图像占位 258880 为 1，音频占位 258881 为 3。因此标记与音频仅因果，两个图像连续段不能合并。V19 图像分别位于 5..260、263..518，边界标记位于 4/261、262/519；图 1 不能看图 2。V12 的 1008 个图像软 Token 位于 5..1012，E2B 的 W=512 仍是纯因果滑窗。另用 31B 的 W=1024 与 V15 的 1089 图像软 Token 验证真正的 vision 超窗行为。
+
+### **3.2 设备 Scatter、PLE 与统一多模态生成**
+
+- **目的**：在 metax:0 完成特征合并及 ID 处理，并保证 Decode 不重复运行编码器。
+- **执行命令**：
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  bash scripts/gemma4/build_infinilm.sh > build/gemma4-step5.3/validation-build.log 2>&1
+  g++ -shared -fPIC -std=c++17 -D_GLIBCXX_USE_CXX11_ABI=1 -I"$MACA_PATH/include" \
+      tests/gemma4/metax_cache_copy_guard.cpp -ldl -o build/gemma4-step5.3/libmultimodal_copy_guard.so
+  env LD_PRELOAD="$PWD/build/gemma4-step5.3/libmultimodal_copy_guard.so" \
+      python3 -u tests/gemma4/test_step5_3_multimodal_e2e.py --mode formulas
+  env LD_PRELOAD="$PWD/build/gemma4-step5.3/libmultimodal_copy_guard.so" \
+      python3 -u tests/gemma4/test_step5_3_multimodal_e2e.py --mode e2e
+  ```
+
+- **涉及文件与改动说明**：`gemma4_multimodal_kernels.maca` 的 Scatter 用设备索引覆写 BF16 行，ID 核同时生成主嵌入及 PLE ID；非法普通文本 ID 在入口拒绝，低层核另做越界防御。`gemma4_multimodal.cpp` 先检查塔能力、容量和占位数量，再逐图/逐音频编码到设备连续特征缓冲；每塔结束同步并 trim 瞬态工作区，然后 Embed、Scatter、PLE 和 Decoder。`multimodal_request.py` 只用 CPU 处理预处理元数据，不在 CPU 拼接特征。`loader.py` 按真实 expected_weights 分配和拷贝权重，每个张量只加载一次。
+- **关键参数与决策依据**：E2B 活跃权重载荷 10,208,596,934 B，其中文本 9,257,138,758 B、视觉 337,089,408 B、音频 614,368,768 B；`cpu_tensors=0`。预计算常驻缓冲为文本 cos/sin 4 个、视觉逆频率 1 个、音频频率 1 个。统一生成入口提前验证 `input_length+max_new_tokens<=capacity`；不支持音频的配置在 Python 和 C++ 两层拒绝，保留 Step 5.2 的拒绝回归。请求重置、trim 和纯文本生成均清理图组指针和多模态缓冲。
+
+Prefill 表示一次处理完整输入序列，Decode 表示逐步生成新 Token。视觉与音频使用各自的 SDK（设备开发工具包）句柄及池化工作区；视觉结束后先销毁绑定工作区的 BLAS 句柄再回收，音频同样独立 trim。Decode 在 C++ 循环中执行，只将 64 位 Token ID 回传；Top-5 诊断使用可关闭的设备快照，在受监视热路径结束后读取。库接口通过 `load_multimodal_model` 与 `MultimodalRequest` 使用；没有将尚未扩展的通用引擎输入适配器标为支持多模态。
+
+### **3.3 BF16 误差定位与真实 SDK 几何适配**
+
+- **目的**：解决多图与 Decode 舍入差异，不降低逐 Token 门槛。Q/K/V 分别是注意力查询、键和值矩阵；QK 生成分数，PV 将概率矩阵乘以值矩阵，GQA 是多个查询头共享较少 K/V 头的分组注意力。
+- **执行命令**：以下独立诊断实际运行；其临时程序及原始输出作为忽略的构建证据保存。
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  python3 -u build/gemma4-step5.3/vision_batch_diagnose.py
+  python3 -u build/gemma4-step5.3/vision_op_diagnose.py
+  python3 -u build/gemma4-step5.3/text_op_diagnose.py
+  python3 -u build/gemma4-step5.3/attention_diagnose.py
+  python3 -u build/gemma4-step5.3/attention_saved_diagnose.py
+  python3 -u build/gemma4-step5.3/vision_native_op_diagnose.py
+  g++ -shared -fPIC -std=c++17 -D_GLIBCXX_USE_CXX11_ABI=1 -I/opt/maca/include \
+      build/gemma4-step5.3/blas_trace.cpp -L/opt/maca/lib -lmcblas -ldl -o build/gemma4-step5.3/libblas_trace.so
+  LD_PRELOAD="$PWD/build/gemma4-step5.3/libblas_trace.so" python3 -u build/gemma4-step5.3/vision_sdk_trace.py
+  python3 -u build/gemma4-step5.3/norm_diagnose.py
+  python3 -u build/gemma4-step5.3/audio_text_diagnose.py
+  python3 -u build/gemma4-step5.3/audio_attention_isolate.py
+  LD_PRELOAD="$PWD/build/gemma4-step5.3/libblas_trace.so" python3 -u build/gemma4-step5.3/decode_sdk_trace.py
+  ```
+
+- **涉及文件与改动说明**：视觉编码器增加可选参考图像批次数，线性行数按官方 B×N 复现；短多图按实测转置 Key，QK 使用 NN 及真实批量跨距。仍逐图执行，不混合不同图特征。文本注意力在同一 FP32 分数分配中打包概率并存储 PV 结果，尾块补齐至 512；Decode QK 紧凑 BF16 输出后使用逆序行/逆序 tile 原地展开，避免覆盖未读取数据。共享层在不要求全序列 logits 时按官方只处理末尾查询，完整 logits 接口保留原行为。
+- **关键参数与决策依据**：mcBLAS 是 MACA 的矩阵计算程序库。官方双图短序列 QK 真实调用 `ta=0,tb=0,m=n=630,k=64,lda=630,ldb=64,batch=24,compute=68,algo=99`；单图为 `ta=1,tb=0,lda=ldb=768,batch=12`。68 对应 FP32 累加，99 对应 `MCBLAS_GEMM_DEFAULT_TENSOR_OP`。所有 alpha/beta 为 float。文本仍使用 Query 分块 512、`strideA=0` 的零 K/V 扩展分组计算，未增加独立概率缓冲；历史 4096 序列工作区门禁按原值复测。视觉总注意力工作区强制小于 150 MiB。短多图路径为复现官方批量几何，临时复制当前头的矩阵操作数；这些设备缓冲计入 attention_peak，并在该次编码结束后回收。文本 GQA 仍使用零 K/V 扩展的分组计算。27层物理压测实测注意力工作区峰值为 39,354,368 B（37.53125 MiB）。
+
+RMSNorm 是按一行元素的均方根归一化的设备程序；它按当前 MACA MeanOps 真实行数、向量宽度和共享内存规约顺序执行；9 个形状各 24 次随机有参测试，共 37,330,944 个元素与官方 `Gemma4RMSNorm` 全部 `max_abs=0.0`。默认普通公共算子规约保持原契约；本模型显式使用 SDK 对齐顺序。Softmax 是将分数转换为概率的归一化程序，采用 FP32 寄存器、显式共享内存、已验证的 64 项分组顺序、指数/倒数路径和全掩码输出零保护。
+
+### **3.4 两组 26 轮压测与历史回归**
+
+- **目的**：验证容量切换、真实生成、设备回收、27 层视觉计算及旧模块兼容。
+- **执行命令**：
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  bash scripts/gemma4/validate_step5_3.sh > build/gemma4-step5.3/validation-full.log 2>&1
+  bash scripts/gemma4/validate_step5_3.sh --resume-after-reference > build/gemma4-step5.3/validation-resume1.log 2>&1
+  bash scripts/gemma4/validate_step5_3.sh --resume-after-reference > build/gemma4-step5.3/validation-resume2.log 2>&1
+  bash scripts/gemma4/validate_step5_3.sh --resume-after-e2e > build/gemma4-step5.3/validation-resume3.log 2>&1
+  bash scripts/gemma4/validate_step5_3.sh --resume-after-e2e > build/gemma4-step5.3/validation-resume4.log 2>&1
+  bash scripts/gemma4/validate_step5_3.sh --resume-after-real > build/gemma4-step5.3/validation-resume5.log 2>&1
+  bash scripts/gemma4/validate_step5_3.sh --resume-after-real > build/gemma4-step5.3/validation-resume6.log 2>&1
+  python3 -u tests/gemma4/test_step4_2_chunked_attention_boundaries.py --part ops > build/gemma4-step5.3/panel-major-ops.log 2>&1
+  bash scripts/gemma4/validate_step5_3.sh > build/gemma4-step5.3/validation-final.log 2>&1
+  LD_PRELOAD="$PWD/build/gemma4-step4.1/libcache_copy_guard.so" python3 -u tests/gemma4/test_step4_1_ring_and_shared_kv.py > build/gemma4-step5.3/prefill-reference-cache.log 2>&1
+  LD_PRELOAD="$PWD/build/gemma4-step3.2/libdecode_copy_guard.so" python3 -u tests/gemma4/test_step3_2_text20_strict.py --output build/gemma4-step5.3/text20-preflight.json > build/gemma4-step5.3/text20-preflight.log 2>&1
+  bash scripts/gemma4/validate_step5_3.sh --resume-after-real > build/gemma4-step5.3/validation-history-retry.log 2>&1
+  bash scripts/gemma4/validate_step5_3.sh --resume-history-after-step2_2 > build/gemma4-step5.3/validation-history-format-resume.log 2>&1
+  ```
+
+- **涉及文件与改动说明**：统一脚本校验参考及报告时间，不把旧 PASS 作为新测试。续跑选项仅跳过同一候选版本已实际完成的参考或 29 组端到端；改变压力测试预热后重跑全部 26 轮。下层历史入口 `validate_step5_2.sh` 递归运行 Step 5.1、4.3、4.2、4.1、3.2 及其全部前置验收，包括 Step 1.2 的两种官方 Golden。最终另强制文本 `prompts_20` 必须 20/20。
+- **关键参数与决策依据**：用户已同意容量冲突处理：每轮先分配/释放目标 512、2048、16；不足时先验证拒绝且编码器未运行，再用 512 或 2048 真正生成。预算 70/140/280/560/1120 的实际软 Token 为 64/121/256/529/1089，补齐 Patch 为 630/1260/2520/5040/10080，按官方真实预处理记录。
+
+用户已同意 31B 沿用已验收的合成权重：真实 31B checkpoint 未下载。压力测试使用相同确定性合成权重运行真实 27 层 GPU 算子，并分配真实 31B KV；这验证结构、物理容量、重复输出和回收，不是预训练权重精度。静态等效载荷 62,546,173,024 B，减去驻留视觉权重 1,151,487,072 B，实际占位 61,394,685,952 B；额外静态 guard 为 35 MiB；先预热五档图像及全部容量，再建立约 60,996 MiB 静态基线。
+
+### **3.5 日志、提交与远端一致性**
+
+- **目的**：保存可复核的源码、测试和单文件工作日志，不提交生成物。
+- **执行命令**：完成全部 PASS 后执行以下提交和推送；源码提交号在目录表后续回填，避免日志自引用提交号。
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  git diff --check
+  git check-ignore scripts/gemma4/validate_step5_3.sh worklogs/WORKLOG.md
+  git submodule foreach --recursive 'test -z "$(git status --porcelain)"'
+  git -C third_party/InfiniCore status --short
+  git status --short
+  git add csrc/models/gemma4 python/infinilm/models/gemma4/loader.py python/infinilm/models/gemma4/multimodal_request.py xmake.lua \
+      scripts/gemma4/generate_step5_3_reference.py scripts/gemma4/validate_step5_3.sh tests/gemma4/test_step5_3_multimodal_e2e.py worklogs/WORKLOG.md
+  git diff --cached --name-only
+  git commit -m "feat(gemma4): integrate native multimodal prefill and decode"
+  git push origin feat/gemma4-metax
+  git add worklogs/WORKLOG.md
+  git commit -m "docs(gemma4): record Step 5.3 source commit"
+  git push origin feat/gemma4-metax
+  git rev-parse HEAD
+  git ls-remote origin refs/heads/feat/gemma4-metax
+  git status --porcelain
+  ```
+
+- **涉及文件与改动说明**：`AGENTS.md` 已有单文件追加规范，本步保持该规范，不重复修改。`.gitignore` 已有 `!/scripts/gemma4/*.sh` 和日志放行；`git check-ignore` 无输出，退出码 1 表示二者未被忽略。提交文件清单单独检查，权重、`build/`、`artifacts/` 和动态库不加入暂存区。
+- **关键参数与决策依据**：目标分支始终 `feat/gemma4-metax`；源码和目录回填分两次提交。最终本地与远端完整提交号及干净工作区在交付结果中列出；不会写入凭据。
+
+## **4. 文件变更清单**
+
+
+| 文件路径 | 操作类型（新建/修改/删除） | 作用说明 |
+| --- | --- | --- |
+| `csrc/models/gemma4/kernels/gemma4_multimodal_kernels.h` | 新建 | 声明 ScatterRows、设备 Scatter 与 ID 重映射接口。 |
+| `csrc/models/gemma4/kernels/gemma4_multimodal_kernels.maca` | 新建 | 实现 BF16 行覆写、主嵌入和 PLE ID 重映射；每次发射受检。 |
+| `csrc/models/gemma4/gemma4_multimodal.cpp` | 新建 | 统一权重所有者、塔初始化、驻留审计、Prefill 编码、C++ Decode、请求清理。 |
+| `python/infinilm/models/gemma4/multimodal_request.py` | 新建 | 校验 CPU 预处理元数据，持有设备输入并调用原生多模态接口。 |
+| `scripts/gemma4/generate_step5_3_reference.py` | 新建 | 使用未修改的官方 eager BF16 模型生成 29 组参考、融合探针和源码行号。 |
+| `scripts/gemma4/validate_step5_3.sh` | 新建 | 统一执行新门禁和全部历史回归，验证报告时效、文本 20/20、库来源和显存。 |
+| `tests/gemma4/test_step5_3_multimodal_e2e.py` | 新建 | 64 个官方掩码、32 个 Ring 检查、29 组生成、两组 26 轮压测和拷贝监视。 |
+| `csrc/models/gemma4/gemma4_attention_bindings.cpp` | 修改 | 暴露掩码、Scatter、ID 重映射测试入口。 |
+| `csrc/models/gemma4/gemma4_decoder_bindings.cpp` | 修改 | 暴露多模态装载、Prefill/Decode/生成、计数器和诊断快照，重置时清理请求。 |
+| `csrc/models/gemma4/gemma4_eager_attention.cpp` | 修改 | 接入图像组掩码，复用分数区存储紧凑概率和 PV 输出，控制尾块与 Decode 的 SDK 布局。 |
+| `csrc/models/gemma4/gemma4_for_causal_lm.cpp` | 修改 | 在普通文本请求和缓存重置前清理多模态状态。 |
+| `csrc/models/gemma4/gemma4_for_causal_lm.hpp` | 修改 | 声明视觉/音频塔、统一权重接口、请求缓冲和原生多模态生成接口。 |
+| `csrc/models/gemma4/gemma4_memory.cpp` | 修改 | 释放动态存储时清空图像组设备指针；保留原有容量规划。 |
+| `csrc/models/gemma4/gemma4_memory_bindings.cpp` | 修改 | 统一重置清理；压力测试允许预热后再分配静态占位。 |
+| `csrc/models/gemma4/gemma4_strict_decoder.cpp` | 修改 | 设备 ID 重映射、Scatter 后 PLE、复合掩码、官方共享层末尾查询裁剪与 RMS 顺序。 |
+| `csrc/models/gemma4/gemma4_strict_decoder.hpp` | 修改 | 声明 Scatter 输入和图像组状态。 |
+| `csrc/models/gemma4/gemma4_vision_bindings.cpp` | 修改 | 可选参考图像批次数和设备端诊断快照入口，默认单图接口兼容。 |
+| `csrc/models/gemma4/gemma4_vision_encoder.cpp` | 修改 | 逐图编码时匹配官方批量线性计算形状；短多图 QK 使用实测 NN 布局；严格限制工作区。 |
+| `csrc/models/gemma4/gemma4_vision_encoder.hpp` | 修改 | 声明批量参考上下文、可关闭探针和审计字段。 |
+| `csrc/models/gemma4/kernels/gemma4_attention_kernels.h` | 修改 | 声明复合可见性和紧凑 Decode 分数展开。 |
+| `csrc/models/gemma4/kernels/gemma4_attention_kernels.maca` | 修改 | 统一复合可见性、FP32 Softmax 规约、全掩码零输出、逆序原地分数展开。 |
+| `csrc/models/gemma4/kernels/gemma4_common_kernels.maca` | 修改 | RMSNorm 按真实行数复现 MACA 规约几何；受检宏紧接条件内发射。 |
+| `csrc/models/gemma4/kernels/gemma4_vision_kernels.h` | 修改 | 声明官方多图 Key 布局转换。 |
+| `csrc/models/gemma4/kernels/gemma4_vision_kernels.maca` | 修改 | 新增受检设备端 Key 转置核函数。 |
+| `python/infinilm/models/gemma4/loader.py` | 修改 | 一次装载全部配置塔，逐项验证 checkpoint 账本并审计设备驻留。 |
+| `csrc/models/gemma4/gemma4_kv_cache.cpp` | 修改 | 以已有历史缓存区分真实 Decode 和共享层单查询 Prefill，保持 Ring/线性对照一致。 |
+| `xmake.lua` | 修改 | 加入多模态 MACA 头文件依赖。 |
+| `worklogs/WORKLOG.md` | 修改 | 追加本日志并更新步骤目录表；不新建独立 Step 日志。 |
+
+
+## **5. 验收测试与定量门禁核对**
+
+- **验证命令**：统一脚本及各 mode 命令见 3.2、3.4；最终报告 `build/gemma4-step5.3/acceptance.json`，终端标记 `STEP_5_3_ALL_6_GATES_PASS`。模型参考为实际官方 generate；没有缓存输出替代推理。
+- **门禁核对表**：
+
+
+| 序号 | 验收项 | 目标标准 | 实测结果（附关键原始输出） | 结论 |
+| --- | --- | --- | --- | --- |
+| 1 | 官方掩码/PLE/驻留/拷贝 | 矩阵全一致、1951+60、编码 D2H=0、Decode≤8B | STEP_5_3_FORMULAS_PASS 64；32 Ring；1951+60=2011；cpu_tensors=0；编码总D2H=0；Decode3760B/470Token | PASS |
+| 2 | 视觉 22 题 | 22/22 首步cos>0.9999；严格≥17/22 | 严格18/22；首步mincos=0.999973603155 | PASS |
+| 3 | 音频及混合顺序 | 音频5/5；长音频750软Token、24/24；混合2/2 | 音频5/5；长24/24；混合各16/16，mincos=0.999967749135 | PASS |
+| 4 | 双组26轮 | 各26/26、无OOM/漂移/BLOCKED、峰值≤65260MiB | 真实26/26，静态11038、峰值11590MiB；占位+27层26/26，静态60997、峰值62789MiB；每轮回收偏差≤2MiB | PASS |
+| 5 | 静态与全部历史 | 禁用字符串0、受检发射100%、文本20/20、全部前置PASS | 54/54发射受检；禁止匹配0；文本20/20；历史入口全部真实运行；递归子模块干净 | PASS |
+| 6 | 进程退出显存 | 860±2MiB | 启动860MiB；退出860MiB | PASS |
+
+
+视觉逐题实测：
+
+
+| 题号 | 图像软Token | 生成Token数 | 首步cos_sim | max_abs | 严格一致 | 首分歧步（从0起） |
+| --- | --- | --- | --- | --- | --- | --- |
+| V01 | 64 | 16 | 1.000000000000 | 0.0 | 是 | — |
+| V02 | 63 | 16 | 1.000000000000 | 0.0 | 是 | — |
+| V03 | 121 | 16 | 1.000000000000 | 0.0 | 是 | — |
+| V04 | 130 | 16 | 1.000000000000 | 0.0 | 是 | — |
+| V05 | 256 | 16 | 0.999974926429 | 0.5625 | 是 | — |
+| V06 | 266 | 16 | 0.999983094704 | 0.5 | 否 | 13 |
+| V07 | 529 | 16 | 0.999981442628 | 0.4375 | 是 | — |
+| V08 | 540 | 16 | 0.999988651517 | 0.375 | 是 | — |
+| V09 | 1089 | 16 | 0.999984536841 | 0.4375 | 是 | — |
+| V10 | 1064 | 16 | 0.999985779946 | 0.5625 | 是 | — |
+| V11 | 1056 | 16 | 0.999985939369 | 0.375 | 是 | — |
+| V12 | 1008 | 16 | 0.999987460495 | 0.375 | 是 | — |
+| V13 | 1098 | 16 | 0.999987944833 | 0.375 | 是 | — |
+| V14 | 1098 | 16 | 0.999983936282 | 0.4375 | 是 | — |
+| V15 | 1089 | 16 | 0.999984720654 | 0.4375 | 否 | 7 |
+| V16 | 1089 | 16 | 0.999986960607 | 0.375 | 是 | — |
+| V17 | 1089 | 16 | 0.999979720259 | 0.5 | 否 | 3 |
+| V18 | 1089 | 16 | 0.999986902237 | 0.4375 | 是 | — |
+| V19 | 512 | 16 | 0.999973603155 | 0.4931640625 | 是 | — |
+| V20 | 512 | 16 | 0.999984281420 | 0.5 | 是 | — |
+| V21 | 768 | 16 | 0.999985167704 | 0.375 | 是 | — |
+| V22 | 768 | 16 | 0.999975162187 | 0.625 | 否 | 13 |
+
+
+音频和三模态逐题实测：
+
+
+| 题号/顺序 | 图像/音频软Token | 实际/参考生成Token数 | 首步cos_sim | max_abs | 严格一致 |
+| --- | --- | --- | --- | --- | --- |
+| A_E2E_01 | 0/50 | 14/14 | 1.000000000000 | 0.0 | 是 |
+| A_E2E_02 | 0/63 | 16/16 | 1.000000000000 | 0.0 | 是 |
+| A_E2E_03 | 0/75 | 16/16 | 1.000000000000 | 0.0 | 是 |
+| A_E2E_04 | 0/100 | 16/16 | 1.000000000000 | 0.0 | 是 |
+| A_LONG_30S | 0/750 | 24/24 | 0.999929330308 | 0.625 | 是 |
+| M_IA | 128/50 | 16/16 | 0.999978754905 | 0.578125 | 是 |
+| M_AI | 128/50 | 16/16 | 0.999967749135 | 0.5 | 是 |
+
+
+融合中间值实测边界：
+
+
+| 用例 | Scatter后 max_abs / cos | 身份PLE max_abs | 组合PLE max_abs / cos |
+| --- | --- | --- | --- |
+| V01 | 0.0 / 1.000000000000 | 0.0 | 0.0 / 1.000000000000 |
+| V12 | 0.0 / 1.000000000000 | 0.0 | 0.0 / 1.000000000000 |
+| V19 | 0.0 / 1.000000000000 | 0.0 | 0.0 / 1.000000000000 |
+| V20 | 0.0 / 1.000000000000 | 0.0 | 0.0 / 1.000000000000 |
+| A_E2E_01 | 0.0 / 1.000000000000 | 0.0 | 0.0 / 1.000000000000 |
+| A_LONG_30S | 0.0 / 1.000000000000 | 0.0 | 0.0 / 1.000000000000 |
+| M_IA | 0.125 / 0.999989540666 | 0.0 | 0.5078125 / 0.999986812866 |
+| M_AI | 0.125 / 0.999989540666 | 0.0 | 0.5078125 / 0.999986812866 |
+
+
+有分歧视觉题的真实 Top-5 如下。ULP 表示该 BF16 数值到下一个可表示数的间距；步号从 0 开始。并列时 Top-5 排序未必等于 argmax 的最小 ID 选择；真实选中 ID 单独列出。V22 的官方间距为 3 ULP，未将它描述为官方平局。
+
+
+- `V06`，步 13，原生选择 56872，HF 选择 16829；原生 margin=0.125（1.0 ULP），HF margin=0.0（0.0 ULP）。
+
+| 排名 | 原生ID | 原生Logit | HF ID | HF Logit |
+| --- | --- | --- | --- | --- |
+| 1 | 56872 | 22.25 | 56872 | 22.25 |
+| 2 | 16829 | 22.125 | 16829 | 22.25 |
+| 3 | 115010 | 19.125 | 115010 | 19.25 |
+| 4 | 236770 | 17.875 | 236770 | 18.0 |
+| 5 | 113799 | 17.875 | 113799 | 18.0 |
+
+
+
+- `V15`，步 7，原生选择 85351，HF 选择 83104；原生 margin=0.0（0.0 ULP），HF margin=0.0（0.0 ULP）。
+
+| 排名 | 原生ID | 原生Logit | HF ID | HF Logit |
+| --- | --- | --- | --- | --- |
+| 1 | 85351 | 15.125 | 149826 | 15.0 |
+| 2 | 149826 | 15.125 | 85351 | 15.0 |
+| 3 | 83104 | 14.875 | 83104 | 15.0 |
+| 4 | 127294 | 11.625 | 127294 | 11.6875 |
+| 5 | 61738 | 10.0625 | 61738 | 10.25 |
+
+
+
+- `V17`，步 3，原生选择 237716，HF 选择 237282；原生 margin=0.125（1.0 ULP），HF margin=0.0（0.0 ULP）。
+
+| 排名 | 原生ID | 原生Logit | HF ID | HF Logit |
+| --- | --- | --- | --- | --- |
+| 1 | 237716 | 19.875 | 237282 | 19.75 |
+| 2 | 237282 | 19.75 | 237716 | 19.75 |
+| 3 | 168349 | 9.1875 | 168349 | 9.1875 |
+| 4 | 239079 | 7.90625 | 239079 | 7.96875 |
+| 5 | 21181 | 7.84375 | 21181 | 7.75 |
+
+
+
+- `V22`，步 13，原生选择 47710，HF 选择 237009；原生 margin=0.0（0.0 ULP），HF margin=0.375（3.0 ULP）。
+
+| 排名 | 原生ID | 原生Logit | HF ID | HF Logit |
+| --- | --- | --- | --- | --- |
+| 1 | 47710 | 17.0 | 237009 | 17.375 |
+| 2 | 237009 | 17.0 | 47710 | 17.0 |
+| 3 | 19436 | 16.875 | 19436 | 17.0 |
+| 4 | 236743 | 15.25 | 236743 | 15.5 |
+| 5 | 206414 | 14.125 | 13289 | 14.25 |
+
+
+
+真实 E2B 26 轮；“目标分配”包含先分配目标容量的占用，“执行峰值”为生成期间采样，采样间隔 0.2 秒：
+
+
+| 轮 | 预算/实际软Token | 目标cap | 受控拒绝 | 执行cap | 目标分配MiB | 执行峰值MiB | Trim后MiB | HF/重复一致 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | 70/64 | 512 | 否 | 512 | 11138 | 11092 | 11038 | PASS |
+| 2 | 140/121 | 2048 | 否 | 2048 | 11478 | 11128 | 11038 | PASS |
+| 3 | 280/256 | 16 | 是 | 512 | 11038 | 11194 | 11038 | PASS |
+| 4 | 560/529 | 512 | 是 | 2048 | 11138 | 11326 | 11038 | PASS |
+| 5 | 1120/1089 | 2048 | 否 | 2048 | 11478 | 11590 | 11038 | PASS |
+| 6 | 70/64 | 16 | 是 | 512 | 11038 | 11092 | 11038 | PASS |
+| 7 | 140/121 | 512 | 否 | 512 | 11138 | 11112 | 11038 | PASS |
+| 8 | 280/256 | 2048 | 否 | 2048 | 11478 | 11210 | 11038 | PASS |
+| 9 | 560/529 | 16 | 是 | 2048 | 11038 | 11326 | 11038 | PASS |
+| 10 | 1120/1089 | 512 | 是 | 2048 | 11138 | 11590 | 11038 | PASS |
+| 11 | 70/64 | 2048 | 否 | 2048 | 11478 | 11108 | 11038 | PASS |
+| 12 | 140/121 | 16 | 是 | 512 | 11038 | 11112 | 11038 | PASS |
+| 13 | 280/256 | 512 | 否 | 512 | 11138 | 11194 | 11038 | PASS |
+| 14 | 560/529 | 2048 | 否 | 2048 | 11478 | 11326 | 11038 | PASS |
+| 15 | 1120/1089 | 16 | 是 | 2048 | 11038 | 11590 | 11038 | PASS |
+| 16 | 70/64 | 512 | 否 | 512 | 11138 | 11092 | 11038 | PASS |
+| 17 | 140/121 | 2048 | 否 | 2048 | 11478 | 11128 | 11038 | PASS |
+| 18 | 280/256 | 16 | 是 | 512 | 11038 | 11194 | 11038 | PASS |
+| 19 | 560/529 | 512 | 是 | 2048 | 11138 | 11326 | 11038 | PASS |
+| 20 | 1120/1089 | 2048 | 否 | 2048 | 11478 | 11590 | 11038 | PASS |
+| 21 | 70/64 | 16 | 是 | 512 | 11038 | 11092 | 11038 | PASS |
+| 22 | 140/121 | 512 | 否 | 512 | 11138 | 11112 | 11038 | PASS |
+| 23 | 280/256 | 2048 | 否 | 2048 | 11478 | 11210 | 11038 | PASS |
+| 24 | 560/529 | 16 | 是 | 2048 | 11038 | 11326 | 11038 | PASS |
+| 25 | 1120/1089 | 512 | 是 | 2048 | 11138 | 11590 | 11038 | PASS |
+| 26 | 70/64 | 2048 | 否 | 2048 | 11478 | 11108 | 11038 | PASS |
+
+
+31B 物理占位 + 合成权重真实 27 层视觉计算 26 轮；每轮真实 KV 容量切换，未使用 31B 预训练权重：
+
+
+| 轮 | 预算 | 补齐Patch | 实际软Token | KV cap | 层数 | 峰值MiB | Trim后MiB | 重复输出/OOM/BLOCKED |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | 70 | 630 | 64 | 512 | 27 | 61915 | 60997 | 一致/0/0 |
+| 2 | 140 | 1260 | 121 | 2048 | 27 | 62097 | 60997 | 一致/0/0 |
+| 3 | 280 | 2520 | 256 | 16 | 27 | 62015 | 60997 | 一致/0/0 |
+| 4 | 560 | 5040 | 529 | 512 | 27 | 62259 | 60997 | 一致/0/0 |
+| 5 | 1120 | 10080 | 1089 | 2048 | 27 | 62789 | 60997 | 一致/0/0 |
+| 6 | 70 | 630 | 64 | 16 | 27 | 61875 | 60997 | 一致/0/0 |
+| 7 | 140 | 1260 | 121 | 512 | 27 | 61973 | 60997 | 一致/0/0 |
+| 8 | 280 | 2520 | 256 | 2048 | 27 | 62179 | 60997 | 一致/0/0 |
+| 9 | 560 | 5040 | 529 | 16 | 27 | 62219 | 60997 | 一致/0/0 |
+| 10 | 1120 | 10080 | 1089 | 512 | 27 | 62665 | 60997 | 一致/0/0 |
+| 11 | 70 | 630 | 64 | 2048 | 27 | 62039 | 60997 | 一致/0/0 |
+| 12 | 140 | 1260 | 121 | 16 | 27 | 61933 | 60997 | 一致/0/0 |
+| 13 | 280 | 2520 | 256 | 512 | 27 | 62055 | 60997 | 一致/0/0 |
+| 14 | 560 | 5040 | 529 | 2048 | 27 | 62383 | 60997 | 一致/0/0 |
+| 15 | 1120 | 10080 | 1089 | 16 | 27 | 62625 | 60997 | 一致/0/0 |
+| 16 | 70 | 630 | 64 | 512 | 27 | 61915 | 60997 | 一致/0/0 |
+| 17 | 140 | 1260 | 121 | 2048 | 27 | 62097 | 60997 | 一致/0/0 |
+| 18 | 280 | 2520 | 256 | 16 | 27 | 62015 | 60997 | 一致/0/0 |
+| 19 | 560 | 5040 | 529 | 512 | 27 | 62259 | 60997 | 一致/0/0 |
+| 20 | 1120 | 10080 | 1089 | 2048 | 27 | 62789 | 60997 | 一致/0/0 |
+| 21 | 70 | 630 | 64 | 16 | 27 | 61875 | 60997 | 一致/0/0 |
+| 22 | 140 | 1260 | 121 | 512 | 27 | 61973 | 60997 | 一致/0/0 |
+| 23 | 280 | 2520 | 256 | 2048 | 27 | 62179 | 60997 | 一致/0/0 |
+| 24 | 560 | 5040 | 529 | 16 | 27 | 62219 | 60997 | 一致/0/0 |
+| 25 | 1120 | 10080 | 1089 | 512 | 27 | 62665 | 60997 | 一致/0/0 |
+| 26 | 70 | 630 | 64 | 2048 | 27 | 62039 | 60997 | 一致/0/0 |
+
+
+## **6. 遇到的问题与解决记录**
+
+- **报错现象**：初始 V19 首步余弦 `0.999818841340`；调整 RMS 后仍曾为 `0.999683876800`；混合反序曾低于 0.9999。
+  **直接原因**：原生逐图编码精确匹配官方 batch=1，但官方完整多图前向的线性行数、QK 转置与批量布局不同；把它们只视作数学等价不能保证当前 SDK BF16 舍入完全一致。
+  **处理方法**：先实测逐图对比 max_abs=0，再跟踪官方 SDK 调用；适配 B×N 线性、短多图 NN Key 布局和真实跨距。V19/V20 的 Scatter、身份/组合 PLE 最终全部 max_abs=0；混合输入的剩余边界按实测表记录，未编造逐比特一致。
+- **报错现象**：V19 第一层前 512 查询输出完全一致，尾 32 查询有 4 个 BF16 数值不同，max_abs=0.001953125。
+  **直接原因**：PV 尾块宽度改变底层矩阵计算的舍入路径；概率矩阵已逐元素一致。
+  **处理方法**：尾块补齐到 512，仍在同一 FP32 分数分配内存放概率和输出，没有额外常驻概率分配。
+- **报错现象**：首轮完整端到端视觉已达 19/22，但音频仅 3/5；A_E2E_02 在步7、长音频在步20分歧，官方分别为平局，原生 top2 相差 1 ULP。
+  **直接原因**：官方共享层从第15层开始只计算末尾查询；原生此前仍计算全部位置。独立喂入同一 HF Q/K/V 后，Decode 第2层概率完全一致但输出有 0.0009765625 差异，进一步 SDK 跟踪确认了 QK 紧凑 BF16 输出和跨距差异。
+  **处理方法**：实现配置驱动的共享后缀查询裁剪、Decode 紧凑 QK 和逆序原地展开、连续 PV 输出。未改变 argmax 为近似平局、未使用 Golden Token 干预生成；最终音频 5/5、长音频24/24，A_E2E_02 首步 max_abs=0。
+- **报错现象**：压力测试首次完整初始化 2048 容量后，Trim 为 11038 MiB，早期基线为 11032 MiB；SDK 可用字节同样相差 6 MiB。
+  **直接原因**：基线只预热了真实生成形状，没有完整触达所有容量规划的设备分配，首次 materialize 出现额外常驻初始化。
+  **处理方法**：两次完整预热 512/2048/16 并要求 SMI 与 SDK 字节双重稳定；物理测试单独预热采样仍未消除 SDK 额外 2 MiB+4 KiB 占用；改为两次完整预热“KV 已分配时编码和输出校验”的组合路径后，两次基线稳定，最终每轮均精确回到 60997 MiB。物理占位在组合预热后再分配。门槛保持 2 MiB，没有扩大容差。
+- **报错现象**：开发期真实压测第22轮前出现 `Memory exception on virtual address 0x0`、`Address does not belong to a known buffer`、`mcruntime api will be disabled`，进程 SIGSEGV；前21轮全部完成。
+  **直接原因**：SDK 报告空地址设备异常，未获得内部源码或有效栈，无法证明内部根因；不能把该次失败标为通过或声称已根治 SDK。
+  **处理方法**：保存 `stress-real-segfault-round22.log/json`，停止后续 GPU 任务；独立新进程小矩阵和5次重复 BF16 计算全部通过，显存回到860 MiB。增加每轮阶段记录后从第1轮重跑，最终26/26通过；最终历史回归亦实际执行。未更换驱动、SDK或PyTorch，未执行平台 GPU 重启。仍把该次异常作为稳定性局限保留。
+- **报错现象**：初始工具命令预加载了不存在的 `libgemma4_copy_guard.so`，随后 `undefined symbol: cache_guard_d2h`；另有调试编译报 `decltype cannot resolve address of overloaded function`、Softmax 局部 `groups` 遮蔽指针导致编译失败。
+  **直接原因**：分别为临时命令文件名错误、mcBLAS C++ 重载取址不明确、局部变量命名冲突。
+  **处理方法**：改用真实 `libaudio_copy_guard.so`/最终新建的 `libmultimodal_copy_guard.so`；跟踪程序采用精确函数指针类型；变量改为 `n_groups`。失败未算入门禁，后续编译和真实监视均通过。
+- **报错现象**：无音频塔拒绝夹具误构造 MoE 的 dense 解码器，报 `strict dense decoder requires bias-free dense tanh-GELU configuration`；静态发射正则曾数出 common 文件6次发射仅1次紧邻宏。
+  **直接原因**：测试夹具未使用 metadata-only 配置构造；格式化将条件发射的结束大括号置于宏前，运行时本来受检但不匹配历史静态门禁。
+  **处理方法**：拒绝夹具改为只加载配置；5个宏移到各自条件块内紧接发射，非空计算行为不变。最终所有54次发射均受检。
+- **报错现象**：历史 Step 4.2 在 T=1024、D=256、G=8、W=512 下分块与不分块相差 0.0009765625，逐比特门禁失败。
+  **直接原因**：完整参考用 T 作为分组跨距，生产分块用 512；同样数学矩阵在当前 SDK 下产生不同 BF16 舍入。
+  **处理方法**：完整参考改为面板优先存储，仍先真实产生全部 Q×T×S 分数且保持完整分配，再以与生产完全一致的 512 查询面板执行消费者；尾块复用已消费的首面板。独立 4.2 ops 重新通过后，从标准统一入口重新生成全部参考并重跑新门禁、双26轮和全历史。第一次独立诊断误用 --mode ops，实际接口为 --part ops；参数错误不算测试通过。已停止旧失败链，后续仅串行接受新结果。
+- **报错现象**：历史 Step 4.1 在 513-Token Prefill 的 Ring/线性对照报 `ring/linear logits differ bitwise at decode step 0`。
+  **直接原因**：共享层末尾查询裁剪后 T=1，但 Prefill 尚未完成；旧参考路径只按 T=1 判断 Decode，错误缩短线性参考的 KV 范围，与仍保留完整 Prefill 瞬态的 Ring 不同。
+  **处理方法**：`gemma4_kv_cache.cpp` 与线性参考读取条件同时要求 `current_seq_len_>0`，明确区分 Prefill 与 Decode。独立全套缓存检查和文本20/20预检通过，再重新执行物理26轮及完整历史链；没有删除原断言。
+- **报错现象**：Step 2.2 数值项全部通过，但旧静态正则在第一个右大括号处截断，误把有参数校验条件的 wrapper 判为没有受检宏。
+  **直接原因**：clang-format 将无大括号的 throw 条件加上大括号，改变旧测试的文本解析范围，未改变程序语义。
+  **处理方法**：恢复两个参数校验条件的等价单句写法，保留原静态断言。重建前后扩展 SHA-256 完全相同：`b9242b1f90aa14b5ac53b9baa349249f625d89f6ef40b10fb496eee508029830`。统一脚本新增受该二进制相等性、各报告时间戳和原 PASS 标记保护的断点续跑：真实重跑 Step 2.2、3.1、1.2，其余已完成测试执行原脚本未修改的最终验收块；所有原断言都执行，不生成替代 PASS 结果。
+- **报错现象**：改变短 QK 批次数、FP32/BF16 线性输出、文本 QK 的一般输出类型等多个诊断尝试没有消除分歧；一次本地补丁断言失败后误启动的原版本测试在加载时被中断。
+  **直接原因**：这些假设没有改变实际首次差异所依赖的完整 SDK 跨距/转置布局；中断为主动停止无效重复任务，记录为 KeyboardInterrupt。
+  **处理方法**：不采用无效改动作为结论，回到逐层和 SDK 调用证据，以上述最终布局修复验收；保留失败日志。
+
+## **7. 下一步衔接**
+
+- **已就绪的输出物**：原生全模态装载、设备 Scatter/ID 重映射、按配置启用的复合掩码、Prefill 编码一次与 C++ Decode、双塔工作区释放、54处受检发射、官方参考及统一六门禁入口、追加式完整日志。代码与日志提交到 `origin feat/gemma4-metax`，构建报告及失败证据保留在忽略目录并另做本机备份。
+- **下一步计划**：进入用户指定的 Phase 6 / Step 6.1 前先核对任务、运行恢复脚本及 GPU 冒烟；对视觉四道分歧题保留 Top-5/ULP 科学归因。HPCC/Mars 因无 SDK 未执行；31B/26B-A4B 完整预训练推理未执行；通用引擎多模态适配和吞吐优化不在本步已验证能力中。历史 SDK 空地址异常未获内部根因，后续长压测仍需保留监测。

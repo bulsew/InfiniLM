@@ -1,0 +1,37 @@
+#include "gemma4_multimodal_kernels.h"
+#include <algorithm>
+namespace gemma4 {
+namespace {
+constexpr int B = 256;
+__global__ void gemma4_scatter_rows_bf16_kernel(const gemma4_bf16 *src, const int32_t *dst, gemma4_bf16 *out, int N, int T, int H) {
+    for (size_t i = size_t(blockIdx.x) * B + threadIdx.x; i < size_t(N) * H; i += size_t(B) * gridDim.x) {
+        int row = dst[i / H];
+        if (row >= 0 && row < T) {
+            out[size_t(row) * H + i % H] = src[i];
+        }
+    }
+}
+__global__ void gemma4_remap_ple_ids_kernel(const int64_t *ids, int64_t *embed, int64_t *ple, int T, int V, int64_t image, int64_t audio, int64_t video, int64_t pad) {
+    for (int i = blockIdx.x * B + threadIdx.x; i < T; i += B * gridDim.x) {
+        int64_t v = ids[i];
+        bool mm = v == image || v == audio || v == video;
+        embed[i] = mm ? pad : v;
+        ple[i] = mm || v < 0 || v >= V ? pad : v;
+    }
+}
+} // namespace
+void scatter_rows_bf16(const gemma4_bf16 *x, const int32_t *p, gemma4_bf16 *y, int N, int T, int H, gemma4Stream_t s) {
+    if (!x || !p || !y || N < 1 || T < 1 || H < 1) {
+        throw std::invalid_argument("[Gemma4Multimodal] invalid scatter geometry");
+    }
+    gemma4_scatter_rows_bf16_kernel<<<std::min<size_t>((size_t(N) * H + B - 1) / B, 4096), B, 0, s>>>(x, p, y, N, T, H);
+    GEMMA4_CHECK_KERNEL_LAUNCH(s, "gemma4_scatter_rows_bf16_kernel");
+}
+void remap_ple_ids(const int64_t *x, int64_t *e, int64_t *p, int T, int V, int64_t image, int64_t audio, int64_t video, int64_t pad, gemma4Stream_t s) {
+    if (!x || !e || !p || T < 1 || V < 1) {
+        throw std::invalid_argument("[Gemma4Multimodal] invalid remap geometry");
+    }
+    gemma4_remap_ple_ids_kernel<<<std::min((T + B - 1) / B, 4096), B, 0, s>>>(x, e, p, T, V, image, audio, video, pad);
+    GEMMA4_CHECK_KERNEL_LAUNCH(s, "gemma4_remap_ple_ids_kernel");
+}
+} // namespace gemma4

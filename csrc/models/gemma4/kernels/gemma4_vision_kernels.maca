@@ -60,6 +60,12 @@ __global__ void expand_scores_k(float *scores, int S) {
         __syncthreads();
     }
 }
+__global__ void reference_key_k(const gemma4_bf16 *x, gemma4_bf16 *y, int N, int heads, int D) {
+    for (size_t i = size_t(blockIdx.x) * B + threadIdx.x; i < size_t(N) * heads * D; i += size_t(B) * gridDim.x) {
+        int t = i / (heads * D), head = (i / D) % heads, d = i % D;
+        y[(size_t(head) * D + d) * N + t] = x[i];
+    }
+}
 __global__ void softmax_k(float *scores, int T, int S, int start, const int32_t *p) {
     int row = blockIdx.x, tid = threadIdx.x, q = start + row % T;
     float *in = scores + size_t(row) * S;
@@ -205,6 +211,10 @@ __global__ void gemma4_vision_standardize_bf16_kernel(const float *x, const gemm
     }
 }
 } // namespace
+void vision_pack_reference_key(const gemma4_bf16 *x, gemma4_bf16 *y, int N, int heads, int D, gemma4Stream_t stream) {
+    reference_key_k<<<grid(size_t(N) * heads * D), B, 0, stream>>>(x, y, N, heads, D);
+    GEMMA4_CHECK_KERNEL_LAUNCH(stream, "reference batched key transpose");
+}
 void vision_cast_rows(const float *x, gemma4_bf16 *y, int rows, int cols, int input_stride, int output_stride, gemma4Stream_t stream) {
     cast_rows_k<<<grid(size_t(rows) * cols), B, 0, stream>>>(x, y, rows, cols, input_stride, output_stride);
     GEMMA4_CHECK_KERNEL_LAUNCH(stream, "vision FP32 accumulator output rounding");

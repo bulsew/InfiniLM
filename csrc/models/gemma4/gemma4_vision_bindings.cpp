@@ -9,12 +9,15 @@ void bind_gemma4_vision(py::module_ &m) {
     using gemma4::Gemma4VisionEncoder;
     py::class_<Gemma4VisionEncoder>(m, "Gemma4VisionEncoder")
         .def(py::init<const std::string &>())
+        .def("enable_probes", &Gemma4VisionEncoder::enable_probes)
+        .def("probe_views", [](Gemma4VisionEncoder &v) {py::dict d;for(auto &[n,b]:v.probe_buffers){d[py::str(n)]=py::make_tuple(reinterpret_cast<uintptr_t>(b->data),v.probe_shapes.at(n));
+}return d; })
         .def("expected_weights", [](Gemma4VisionEncoder &v) { return v.weights.expected; })
         .def("allocate_weight_on_device", [](Gemma4VisionEncoder &v, const std::string &n, const std::vector<int64_t> &s) { v.weights.allocate_weight_on_device(n, s); })
         .def("copy_weight_slice_h2d", [](Gemma4VisionEncoder &v, const std::string &n, uintptr_t p, size_t o, size_t b) { v.weights.copy_weight_slice_h2d(n, p, o, b); })
         .def("audit", [](Gemma4VisionEncoder &v) { return py::module_::import("json").attr("loads")(v.audit().dump()); })
         .def("trim_memory", [](Gemma4VisionEncoder &v) { return py::module_::import("json").attr("loads")(v.trim_memory().dump()); })
-        .def("encode", [](Gemma4VisionEncoder &v, uintptr_t pixels, uintptr_t positions, uintptr_t out, int N, int width, int height, uintptr_t stream, uintptr_t tower) { v.encode(reinterpret_cast<const float *>(pixels), reinterpret_cast<const int32_t *>(positions), reinterpret_cast<gemma4_bf16 *>(out), N, width, height, reinterpret_cast<gemma4Stream_t>(stream), reinterpret_cast<gemma4_bf16 *>(tower)); }, py::arg("pixels"), py::arg("positions"), py::arg("out"), py::arg("patch_count"), py::arg("patch_width"), py::arg("patch_height"), py::arg("stream") = 0, py::arg("tower_out") = 0, py::call_guard<py::gil_scoped_release>())
+        .def("encode", [](Gemma4VisionEncoder &v, uintptr_t pixels, uintptr_t positions, uintptr_t out, int N, int width, int height, uintptr_t stream, uintptr_t tower, int reference_batch) { v.encode(reinterpret_cast<const float *>(pixels), reinterpret_cast<const int32_t *>(positions), reinterpret_cast<gemma4_bf16 *>(out), N, width, height, reinterpret_cast<gemma4Stream_t>(stream), reinterpret_cast<gemma4_bf16 *>(tower), reference_batch); }, py::arg("pixels"), py::arg("positions"), py::arg("out"), py::arg("patch_count"), py::arg("patch_width"), py::arg("patch_height"), py::arg("stream") = 0, py::arg("tower_out") = 0, py::arg("reference_batch") = 1, py::call_guard<py::gil_scoped_release>())
         .def("attention_probe", [](Gemma4VisionEncoder &v, uintptr_t q, uintptr_t k, uintptr_t val, uintptr_t out, uintptr_t p, int N, uintptr_t s) { v.attention_probe(reinterpret_cast<const gemma4_bf16 *>(q), reinterpret_cast<const gemma4_bf16 *>(k), reinterpret_cast<const gemma4_bf16 *>(val), reinterpret_cast<gemma4_bf16 *>(out), reinterpret_cast<const int32_t *>(p), N, reinterpret_cast<gemma4Stream_t>(s)); }, py::arg("q"), py::arg("k"), py::arg("v"), py::arg("out"), py::arg("positions"), py::arg("N"), py::arg("stream") = 0, py::call_guard<py::gil_scoped_release>());
     m.def("gemma4_vision_norm", [](uintptr_t x, uintptr_t w, uintptr_t y, int N, int D, float eps) {
         gemma4::rmsnorm_bf16(reinterpret_cast<const gemma4_bf16 *>(x), reinterpret_cast<const gemma4_bf16 *>(w), reinterpret_cast<gemma4_bf16 *>(y), N, D, eps, nullptr, true);

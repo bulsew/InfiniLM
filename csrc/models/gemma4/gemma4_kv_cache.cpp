@@ -44,21 +44,32 @@ Gemma4KVCache::Gemma4KVCache(const Gemma4Config &c, int cap, gemma4Stream_t st, 
     }
     reset_cursor_only();
 }
-Gemma4KVCache::~Gemma4KVCache() { if(!layers.empty()) {gemma4StreamSynchronize(stream);} }
+Gemma4KVCache::~Gemma4KVCache() {
+    if (!layers.empty()) {
+        gemma4StreamSynchronize(stream);
+    }
+}
 void Gemma4KVCache::release_storage() {
     prefill_transient_kv_.clear();
     layers.clear();
     position_arena.reset();
-    current_seq_len_=0;
+    current_seq_len_ = 0;
 }
 void Gemma4KVCache::reserve_prefill_storage(int T) {
-    if(T<1||T>max_cache_len) {throw std::runtime_error("invalid prefill reservation");}
-    for(auto &s:config.layer_specs) {
-        if(!s.owns_kv||!s.is_sliding||linear_reference||T<=*s.sliding_window) {continue;}
-        auto &l=prefill_transient_kv_[s.layer_idx];
-        size_t bytes=kv_bytes(T,s.num_kv_heads,s.head_dim);
-        l.slots=T;
-        if(!l.k) {l.k=std::make_shared<DeviceBuffer>(bytes,memory_pool);l.v=std::make_shared<DeviceBuffer>(bytes,memory_pool);}
+    if (T < 1 || T > max_cache_len) {
+        throw std::runtime_error("invalid prefill reservation");
+    }
+    for (auto &s : config.layer_specs) {
+        if (!s.owns_kv || !s.is_sliding || linear_reference || T <= *s.sliding_window) {
+            continue;
+        }
+        auto &l = prefill_transient_kv_[s.layer_idx];
+        size_t bytes = kv_bytes(T, s.num_kv_heads, s.head_dim);
+        l.slots = T;
+        if (!l.k) {
+            l.k = std::make_shared<DeviceBuffer>(bytes, memory_pool);
+            l.v = std::make_shared<DeviceBuffer>(bytes, memory_pool);
+        }
     }
 }
 void Gemma4KVCache::begin_step(int T, int pos) {
@@ -117,7 +128,7 @@ KVRead Gemma4KVCache::get_layer_kv(int index, int T, int pos) const {
         return {t.k->bf(), t.v->bf(), nullptr, 0, pos + T, t.slots, false};
     }
     bool ring = s.is_sliding && !linear_reference;
-    int first = s.is_sliding && T <= 1 ? std::max(0, pos + T - *s.sliding_window) : 0;
+    int first = s.is_sliding && T <= 1 && current_seq_len_ > 0 ? std::max(0, pos + T - *s.sliding_window) : 0;
     return {l.k->bf(), l.v->bf(), ring ? l.positions : nullptr, first, pos + T - first, l.slots, ring};
 }
 void Gemma4KVCache::clear_prefill_transient() {

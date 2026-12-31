@@ -1,65 +1,159 @@
 #include "gemma4_attention_kernels.h"
+#include <algorithm>
 #include <cmath>
 namespace gemma4 {
 namespace {
 constexpr int B = 256;
-__device__ float masked(float x, int j, int abs_q, int kv_start, int W, const int32_t *positions) {
+__device__ bool visible(int j, int q, int start, int W, const int32_t *positions, const int32_t *groups) {
+    int k = positions ? positions[j] : start + j;
+    if (k < 0) {
+        return false;
+    }
+    bool same = W && groups && groups[q] > 0 && groups[q] == groups[k];
+    return (k <= q || same) && (!W || k > q - W);
+}
+__device__ float masked(float x, int j, int abs_q, int kv_start, int W, const int32_t *positions, const int32_t *groups) {
     int abs_k = positions ? positions[j] : kv_start + j;
     // Official eager BF16 attention rounds the QK result before FP32 softmax.
     // Keep this numerical boundary without allocating a BF16 score matrix.
     float score = bf16_to_f32(f32_to_bf16(x));
-    return abs_k >= 0 && abs_k <= abs_q && (!W || abs_q - abs_k < W) ? score : -INFINITY;
+    return visible(j, abs_q, kv_start, W, positions, groups) ? score : -INFINITY;
 }
-__global__ void mask_softmax_k(float *scores, int T, int S, int q_start, int kv_start, int W, const int32_t *positions) {
-    const int row = blockIdx.x, r = row % T, tid = threadIdx.x;
-    const int abs_q = q_start + r;
-    float *input = scores + size_t(row) * S;
+__global__ void mask_softmax_k(float *scores, int T, int S, int q_start, int kv_start, int W, const int32_t *positions, const int32_t *groups) {
+    int row = blockIdx.x, tid = threadIdx.x, q = q_start + row % T;
+    float *in = scores + size_t(row) * S;
     __shared__ float scratch[B];
-    float maximum = -INFINITY;
-    for (int j = tid; j < S; j += B) {
-        maximum = fmaxf(maximum, masked(input[j], j, abs_q, kv_start, W, positions));
-    }
-    scratch[tid] = maximum;
-    __syncthreads();
-    for (int step = B / 2; step; step /= 2) {
-        if (tid < step) { scratch[tid] = fmaxf(scratch[tid], scratch[tid + step]); }
-        __syncthreads();
-    }
-    const float row_max = scratch[0];
-    float sum = 0.0f;
-    if (isfinite(row_max)) {
-        for (int j = tid; j < S; j += B) {
-            sum += expf(masked(input[j], j, abs_q, kv_start, W, positions) - row_max);
+    // Short FP32 rows follow MACA's vectorized 64-lane lane-local order;
+    // all block-wide reductions still use an explicit 256-thread shared tree.
+    const int lanes = S >= 512 && S <= 1024 ? kMetaXWavefrontSize : B;
+    int ilp = lanes == kMetaXWavefrontSize ? (S % 4 == 0 ? 4 : (S % 2 == 0 ? 2 : 1)) : 1;
+    float m = -INFINITY;
+    if (tid < lanes) {
+        for (int base = tid * ilp; base < S; base += lanes * ilp) {
+            for (int k = 0; k < ilp && base + k < S; ++k) {
+                m = fmaxf(m, masked(in[base + k], base + k, q, kv_start, W, positions, groups));
+            }
         }
     }
+    scratch[tid] = m;
     __syncthreads();
-    scratch[tid] = sum;
-    __syncthreads();
-    for (int step = B / 2; step; step /= 2) {
-        if (tid < step) { scratch[tid] += scratch[tid + step]; }
+    for (int k = B / 2; k; k /= 2) {
+        if (tid < k) {
+            scratch[tid] = fmaxf(scratch[tid], scratch[tid + k]);
+        }
         __syncthreads();
     }
-    const float denominator = scratch[0];
-    auto output = reinterpret_cast<gemma4_bf16 *>(input);
-    // Compress in increasing tiles. Every thread first reads its float into
-    // a register, then the entire block crosses a barrier before any BF16
-    // store. Stores cover only already-read floats, never a future tile.
-    // A second barrier completes all stores before the next tile begins.
+    m = scratch[0];
+    float sum = 0;
+    if (S > 1024) {
+        // MACA uses four groups for medium rows and eight for long rows,
+        // vector width four, then an ordered sum of the group totals.
+        // Eight logical Wavefront-64 groups use only B=256 physical threads.
+        __shared__ float grouped[8 * kMetaXWavefrontSize];
+        const int n_groups = S <= 2048 ? 4 : 8, logical_width = n_groups * kMetaXWavefrontSize;
+        for (int logical = tid; logical < logical_width; logical += B) {
+            float local = 0;
+            if (isfinite(m)) {
+                for (int base = logical * 4; base < S; base += logical_width * 4) {
+                    for (int k = 0; k < 4 && base + k < S; ++k) {
+                        local += __expf(masked(in[base + k], base + k, q, kv_start, W, positions, groups) - m);
+                    }
+                }
+            }
+            // The installed PyTorch binary uses descending XOR arithmetic
+            // within each group (verified against FP32 outputs), even where
+            // the installed header also contains a hardware-add specialization.
+            grouped[logical] = local;
+        }
+        __syncthreads();
+        for (int step = kMetaXWavefrontSize / 2; step; step /= 2) {
+            for (int logical = tid; logical < logical_width; logical += B) {
+                if (logical % kMetaXWavefrontSize < step) {
+                    grouped[logical] += grouped[logical + step];
+                }
+            }
+            __syncthreads();
+        }
+        if (tid == 0) {
+            float total = grouped[0];
+            for (int group = 1; group < n_groups; ++group) {
+                total += grouped[group * kMetaXWavefrontSize];
+            }
+            scratch[0] = total;
+        }
+        __syncthreads();
+    } else {
+        if (isfinite(m) && tid < lanes) {
+            for (int base = tid * ilp; base < S; base += lanes * ilp) {
+                for (int k = 0; k < ilp && base + k < S; ++k) {
+                    sum += __expf(masked(in[base + k], base + k, q, kv_start, W, positions, groups) - m);
+                }
+            }
+        }
+        __syncthreads();
+        scratch[tid] = sum;
+        __syncthreads();
+        for (int k = B / 2; k; k /= 2) {
+            if (tid < k) {
+                scratch[tid] += scratch[tid + k];
+            }
+            __syncthreads();
+        }
+    }
+    sum = scratch[0];
+#if defined(USE_HPCC_MARS) || defined(__HPCC__)
+    float inverse = sum > 0 ? 1.f / sum : 0;
+#else
+    float inverse = sum > 0 ? __builtin_mxc_rcpf(sum) : 0;
+#endif
+    auto out = reinterpret_cast<gemma4_bf16 *>(in);
     for (int base = 0; base < S; base += B) {
         int j = base + tid;
-        float p = 0.0f;
-        if (j < S && isfinite(row_max) && denominator > 0.0f) {
-            p = expf(masked(input[j], j, abs_q, kv_start, W, positions) - row_max) / denominator;
+        float prob = 0;
+        if (j < S && isfinite(m) && sum > 0) {
+            prob = __expf(masked(in[j], j, q, kv_start, W, positions, groups) - m) * inverse;
         }
         __syncthreads();
-        if (j < S) { output[j] = f32_to_bf16(p); }
+        if (j < S) {
+            out[j] = f32_to_bf16(prob);
+        }
         __syncthreads();
+    }
+}
+__global__ void expand_packed_scores_k(float *scores, int rows, int S) {
+    const auto input = reinterpret_cast<const gemma4_bf16 *>(scores);
+    // Descending rows and tiles make the BF16-to-FP32 expansion overlap-safe.
+    // One block supplies the global ordering without an auxiliary allocation.
+    for (int row = rows - 1; row >= 0; --row) {
+        for (int end = S; end > 0; end -= B) {
+            int j = end - 1 - int(threadIdx.x);
+            bool active = j >= 0 && j >= end - B;
+            float value = active ? bf16_to_f32(input[size_t(row) * S + j]) : 0.f;
+            __syncthreads();
+            if (active) {
+                scores[size_t(row) * S + j] = value;
+            }
+            __syncthreads();
+        }
+    }
+}
+__global__ void visibility_k(uint8_t *out, int T, int S, int qs, int ks, int W, const int32_t *positions, const int32_t *groups) {
+    for (size_t i = size_t(blockIdx.x) * B + threadIdx.x; i < size_t(T) * S; i += size_t(B) * gridDim.x) {
+        out[i] = visible(i % S, qs + i / S, ks, W, positions, groups);
     }
 }
 } // namespace
+void attention_expand_packed_scores(float *scores, int rows, int S, gemma4Stream_t stream) {
+    expand_packed_scores_k<<<1, B, 0, stream>>>(scores, rows, S);
+    GEMMA4_CHECK_KERNEL_LAUNCH(stream, "decode packed BF16 score expansion");
+}
+void attention_visibility(uint8_t *out, int T, int S, int qs, int ks, int W, const int32_t *pos, const int32_t *groups, gemma4Stream_t stream) {
+    visibility_k<<<std::min<size_t>((size_t(T) * S + B - 1) / B, 4096), B, 0, stream>>>(out, T, S, qs, ks, W, pos, groups);
+    GEMMA4_CHECK_KERNEL_LAUNCH(stream, "multimodal attention visibility");
+}
 void attention_mask_softmax(float *scores, int Q, int T, int S, int q_start, int kv_start, int W,
-                            const int32_t *positions, gemma4Stream_t stream) {
-    mask_softmax_k<<<Q * T, B, 0, stream>>>(scores, T, S, q_start, kv_start, W, positions);
+                            const int32_t *positions, gemma4Stream_t stream, const int32_t *groups) {
+    mask_softmax_k<<<Q * T, B, 0, stream>>>(scores, T, S, q_start, kv_start, W, positions, groups);
     GEMMA4_CHECK_KERNEL_LAUNCH(stream, "attention_mask_softmax");
 }
 } // namespace gemma4

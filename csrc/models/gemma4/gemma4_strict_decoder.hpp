@@ -1,9 +1,10 @@
 #pragma once
-#include "gemma4_kv_cache.hpp"
 #include "gemma4_eager_attention.hpp"
+#include "gemma4_kv_cache.hpp"
 #include "gemma4_weights.hpp"
-#include <infini/ops.h>
+#include "kernels/gemma4_multimodal_kernels.h"
 #include <functional>
+#include <infini/ops.h>
 #include <mutex>
 namespace gemma4 {
 struct TensorView {
@@ -21,6 +22,7 @@ public:
     bool owns_stream = true;
     int capacity = 512, position = 0;
     bool probes_enabled = false;
+    const int32_t *image_groups = nullptr;
     std::map<std::string, std::shared_ptr<DeviceBuffer>> work, cosines, sines;
     std::unique_ptr<Gemma4KVCache> kv_cache;
     bool linear_reference = false;
@@ -43,6 +45,6 @@ public:
     void mm(const gemma4_bf16 *, const gemma4_bf16 *, gemma4_bf16 *, int, int, int, int, bool = false);
     gemma4_bf16 *attention(const LayerSpec &, gemma4_bf16 *, int, int);
     gemma4_bf16 *layer(const LayerSpec &, gemma4_bf16 *, gemma4_bf16 *, int, int);
-    gemma4_bf16 *forward(const int64_t *, int, int, bool = false);
+    gemma4_bf16 *forward(const int64_t *, int, int, bool = false, const std::vector<ScatterRows> * = nullptr);
 };
 } // namespace gemma4

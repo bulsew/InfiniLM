@@ -42,9 +42,12 @@ gemma4_bf16 *StrictDecoder::buffer(const std::string &n, size_t count) {
 void StrictDecoder::reset_cache(int cap) { reset_cache_with_observer(cap, {}); }
 void StrictDecoder::reset_cursor_only() {
     std::lock_guard<std::recursive_mutex> lock(execution_mutex);
-    if(!kv_cache) {throw std::runtime_error("[Gemma4Memory] cache is released; reset capacity before use");}
+    if (!kv_cache) {
+        throw std::runtime_error("[Gemma4Memory] cache is released; reset capacity before use");
+    }
     kv_cache->reset_cursor_only();
     position = 0;
+    image_groups = nullptr;
 }
 void StrictDecoder::set_linear_reference(bool yes) {
     std::lock_guard<std::recursive_mutex> lock(execution_mutex);
@@ -107,7 +110,7 @@ gemma4_bf16 *StrictDecoder::attention(const LayerSpec &s, gemma4_bf16 *x, int T,
     std::string p = "model.language_model.layers." + std::to_string(s.layer_idx) + ".self_attn.";
     auto q = buffer("q", size_t(T) * Q * D), qn = buffer("qn", size_t(T) * Q * D), qr = buffer("qr", size_t(T) * Q * D);
     linear(x, weights.get(p + "q_proj.weight"), q, T, Q * D, H);
-    rmsnorm_bf16(q, weights.get(p + "q_norm.weight"), qn, T * Q, D, s.rms_norm_eps, stream);
+    rmsnorm_bf16(q, weights.get(p + "q_norm.weight"), qn, T * Q, D, s.rms_norm_eps, stream, true);
     auto tag = "text_s16.layer_" + std::to_string(s.layer_idx) + ".";
     probe(tag + "q_norm", qn, {1, T, Q, D});
     dense_rope(qn, qr, cosines.at(s.layer_type)->bf(), sines.at(s.layer_type)->bf(), T, Q, D, pos, stream);
@@ -121,12 +124,12 @@ gemma4_bf16 *StrictDecoder::attention(const LayerSpec &s, gemma4_bf16 *x, int T,
         linear(x, weights.get(p + "k_proj.weight"), k, T, K * D, H);
         // Value branches from rawK before key normalization and positional rotation.
         if (s.attention_k_eq_v) {
-            rmsnorm_bf16(k, nullptr, vn, T * K, D, s.rms_norm_eps, stream);
+            rmsnorm_bf16(k, nullptr, vn, T * K, D, s.rms_norm_eps, stream, true);
         } else {
             linear(x, weights.get(p + "v_proj.weight"), v, T, K * D, H);
-            rmsnorm_bf16(v, nullptr, vn, T * K, D, s.rms_norm_eps, stream);
+            rmsnorm_bf16(v, nullptr, vn, T * K, D, s.rms_norm_eps, stream, true);
         }
-        rmsnorm_bf16(k, weights.get(p + "k_norm.weight"), kn, T * K, D, s.rms_norm_eps, stream);
+        rmsnorm_bf16(k, weights.get(p + "k_norm.weight"), kn, T * K, D, s.rms_norm_eps, stream, true);
         probe(tag + "k_norm", kn, {1, T, K, D});
         probe(tag + "v_norm", vn, {1, T, K, D});
         dense_rope(kn, kr, cosines.at(s.layer_type)->bf(), sines.at(s.layer_type)->bf(), T, K, D, pos, stream);
@@ -150,7 +153,7 @@ gemma4_bf16 *StrictDecoder::attention(const LayerSpec &s, gemma4_bf16 *x, int T,
     auto key = view.k + (view.ring ? 0 : size_t(view.first) * K * D);
     auto value = view.v + (view.ring ? 0 : size_t(view.first) * K * D);
     auto positions = view.positions;
-    if (linear_reference && s.is_sliding && T == 1) {
+    if (linear_reference && s.is_sliding && T == 1 && kv_cache->current_seq_len_ > 0) {
         // Test-only full-history reference: materialize its visible N_kv-head
         // window in the same physical slot order as the direct ring reader.
         // This controls floating-point reduction order without expanding KV
@@ -165,7 +168,7 @@ gemma4_bf16 *StrictDecoder::attention(const LayerSpec &s, gemma4_bf16 *x, int T,
     }
     eager_attention->run(qr, key, value, joined, T, N, Q, K, D, pos,
                          positions ? 0 : view.first, s.sliding_window.value_or(0),
-                         float(s.attn_scaling), stream, positions);
+                         float(s.attn_scaling), stream, positions, image_groups);
     probe(tag + "attn_out", joined, {1, T, Q, D});
     auto output = buffer("attn_projected", size_t(T) * H);
     linear(joined, weights.get(p + "o_proj.weight"), output, T, H, Q * D);
@@ -176,18 +179,18 @@ gemma4_bf16 *StrictDecoder::layer(const LayerSpec &s, gemma4_bf16 *x, gemma4_bf1
     size_t n = size_t(T) * H;
     std::string p = "model.language_model.layers." + std::to_string(s.layer_idx) + ".";
     auto norm = buffer("norm", n);
-    rmsnorm_bf16(x, weights.get(p + "input_layernorm.weight"), norm, T, H, s.rms_norm_eps, stream);
+    rmsnorm_bf16(x, weights.get(p + "input_layernorm.weight"), norm, T, H, s.rms_norm_eps, stream, true);
     auto a = attention(s, norm, T, pos);
-    rmsnorm_bf16(a, weights.get(p + "post_attention_layernorm.weight"), norm, T, H, s.rms_norm_eps, stream);
+    rmsnorm_bf16(a, weights.get(p + "post_attention_layernorm.weight"), norm, T, H, s.rms_norm_eps, stream, true);
     dense_binary(x, norm, x, n, 0, 1, stream);
-    rmsnorm_bf16(x, weights.get(p + "pre_feedforward_layernorm.weight"), norm, T, H, s.rms_norm_eps, stream);
+    rmsnorm_bf16(x, weights.get(p + "pre_feedforward_layernorm.weight"), norm, T, H, s.rms_norm_eps, stream, true);
     auto gate = buffer("gate", size_t(T) * F), up = buffer("up", size_t(T) * F), act = buffer("act", size_t(T) * F);
     linear(norm, weights.get(p + "mlp.gate_proj.weight"), gate, T, F, H);
     linear(norm, weights.get(p + "mlp.up_proj.weight"), up, T, F, H);
     dense_geglu(gate, up, act, size_t(T) * F, stream);
     auto ff = buffer("ff", n);
     linear(act, weights.get(p + "mlp.down_proj.weight"), ff, T, H, F);
-    rmsnorm_bf16(ff, weights.get(p + "post_feedforward_layernorm.weight"), norm, T, H, s.rms_norm_eps, stream);
+    rmsnorm_bf16(ff, weights.get(p + "post_feedforward_layernorm.weight"), norm, T, H, s.rms_norm_eps, stream, true);
     dense_binary(x, norm, x, n, 0, 1, stream);
     if (P) {
         auto g = buffer("plegate", size_t(T) * P), pi = buffer("pleslice", size_t(T) * P), one = buffer("pleones", size_t(T) * P);
@@ -196,48 +199,77 @@ gemma4_bf16 *StrictDecoder::layer(const LayerSpec &s, gemma4_bf16 *x, gemma4_bf1
         dense_ple_slice(ple, pi, T, config.num_hidden_layers, P, s.layer_idx, stream);
         dense_geglu(g, pi, one, size_t(T) * P, stream);
         linear(one, weights.get(p + "per_layer_projection.weight"), ff, T, H, P);
-        rmsnorm_bf16(ff, weights.get(p + "post_per_layer_input_norm.weight"), norm, T, H, s.rms_norm_eps, stream);
+        rmsnorm_bf16(ff, weights.get(p + "post_per_layer_input_norm.weight"), norm, T, H, s.rms_norm_eps, stream, true);
         dense_binary(x, norm, x, n, 0, 1, stream);
     }
     dense_scalar(x, weights.get(p + "layer_scalar"), x, n, stream);
     probe("text_s16.layer_" + std::to_string(s.layer_idx) + ".output", x, {1, T, H});
     return x;
 }
-gemma4_bf16 *StrictDecoder::forward(const int64_t *ids, int T, int pos, bool all_logits) {
+gemma4_bf16 *StrictDecoder::forward(const int64_t *ids, int T, int pos, bool all_logits, const std::vector<ScatterRows> *scatter) {
     std::lock_guard<std::recursive_mutex> lock(execution_mutex);
-    if(!kv_cache) {throw std::runtime_error("[Gemma4Memory] cache is released; reset capacity before forward");}
+    if (!kv_cache) {
+        throw std::runtime_error("[Gemma4Memory] cache is released; reset capacity before forward");
+    }
     if (T <= 0 || pos < 0 || pos != position || pos + T > capacity) {
         throw std::runtime_error("invalid forward position or cache capacity");
     }
     kv_cache->begin_step(T, pos);
     int H = config.hidden_size, P = config.hidden_size_per_layer_input, L = config.num_hidden_layers, V = config.vocab_size;
     auto x = buffer("hidden", size_t(T) * H);
-    embedding_scaled_bf16(weights.get("model.language_model.embed_tokens.weight"), ids, x, T, V, H, stream);
+    const int64_t *embed_ids = ids, *ple_ids = ids;
+    if (scatter) {
+        auto e = reinterpret_cast<int64_t *>(buffer("mm_embed_ids", size_t(T) * 4));
+        auto p = reinterpret_cast<int64_t *>(buffer("mm_ple_ids", size_t(T) * 4));
+        remap_ple_ids(ids, e, p, T, P ? config.vocab_size_per_layer_input : V,
+                      config.effective_token_ids.at("image_token_id").get<int64_t>(), config.effective_token_ids.at("audio_token_id").get<int64_t>(),
+                      config.effective_token_ids.at("video_token_id").get<int64_t>(), config.text_token_ids.at("pad_token_id").get<int64_t>(), stream);
+        embed_ids = e;
+        ple_ids = p;
+    }
+    embedding_scaled_bf16(weights.get("model.language_model.embed_tokens.weight"), embed_ids, x, T, V, H, stream);
+    if (scatter) {
+        for (auto &part : *scatter) {
+            scatter_rows_bf16(part.src, part.positions, x, part.rows, T, H, stream);
+        }
+    }
     probe("text_s16.embed_tokens", x, {1, T, H});
     gemma4_bf16 *ple = nullptr;
     if (P) {
         size_t n = size_t(T) * L * P;
         auto identity = buffer("ple_identity", n), proj = buffer("ple_project", n), context = buffer("ple_context", n);
         ple = buffer("ple_combined", n);
-        dense_embedding(weights.get("model.language_model.embed_tokens_per_layer.weight"), ids, identity, T, config.vocab_size_per_layer_input, L * P, bf16_to_f32(f32_to_bf16(std::sqrt(float(P)))), stream);
+        dense_embedding(weights.get("model.language_model.embed_tokens_per_layer.weight"), ple_ids, identity, T, config.vocab_size_per_layer_input, L * P, bf16_to_f32(f32_to_bf16(std::sqrt(float(P)))), stream);
         probe("text_s16.embed_tokens_per_layer", identity, {1, T, L * P});
         linear(x, weights.get("model.language_model.per_layer_model_projection.weight"), proj, T, L * P, H);
         probe("text_s16.per_layer_model_projection", proj, {1, T, L * P});
         dense_binary(proj, nullptr, proj, n, 2, 1 / std::sqrt(float(H)), stream);
-        rmsnorm_bf16(proj, weights.get("model.language_model.per_layer_projection_norm.weight"), context, T * L, P, config.rms_norm_eps, stream);
+        rmsnorm_bf16(proj, weights.get("model.language_model.per_layer_projection_norm.weight"), context, T * L, P, config.rms_norm_eps, stream, true);
         probe("text_s16.per_layer_projection_norm", context, {1, T, L, P});
         dense_binary(context, identity, ple, n, 3, float(1 / std::sqrt(2.0)), stream);
         probe("text_s16.ple_combined", ple, {1, T, L, P});
     }
+    int active_rows = T, active_position = pos;
+    const int first_shared = config.num_hidden_layers - config.num_kv_shared_layers;
     for (auto &s : config.layer_specs) {
-        x = layer(s, x, ple, T, pos);
+        // Match official eager logits_to_keep=1: after the last KV producer,
+        // remaining layers consume only the final query and its PLE row.
+        if (!all_logits && active_rows > 1 && config.num_kv_shared_layers > 0 && s.layer_idx == first_shared) {
+            x += size_t(active_rows - 1) * H;
+            if (ple) {
+                ple += size_t(active_rows - 1) * L * P;
+            }
+            active_position += active_rows - 1;
+            active_rows = 1;
+        }
+        x = layer(s, x, ple, active_rows, active_position);
     }
-    auto norm = buffer("final_norm", size_t(T) * H);
-    rmsnorm_bf16(x, weights.get("model.language_model.norm.weight"), norm, T, H, config.rms_norm_eps, stream);
-    int rows = all_logits ? T : 1;
+    auto norm = buffer("final_norm", size_t(active_rows) * H);
+    rmsnorm_bf16(x, weights.get("model.language_model.norm.weight"), norm, active_rows, H, config.rms_norm_eps, stream, true);
+    int rows = all_logits ? active_rows : 1;
     auto logits = buffer("logits", size_t(rows) * V);
     auto w = weights.get(config.tie_word_embeddings ? "model.language_model.embed_tokens.weight" : "lm_head.weight");
-    linear(norm + (all_logits ? 0 : size_t(T - 1) * H), w, logits, rows, V, H);
+    linear(norm + (all_logits ? 0 : size_t(active_rows - 1) * H), w, logits, rows, V, H);
     probe("text_s16.logits_before_softcap", logits, {1, rows, V});
     if (config.final_logit_softcapping) {
         softcap_bf16(logits, logits, size_t(rows) * V, *config.final_logit_softcapping, stream);

@@ -106,3 +106,33 @@ def load_audio_model(model_dir):
     audit['device_clipping_scalars']=sum(k.endswith(('input_min','input_max','output_min','output_max')) for k in expected)
     print('GEMMA4_AUDIO_WEIGHT_RESIDENCY',json.dumps(audit),flush=True)
     return model,audit
+
+
+def load_multimodal_model(model_dir, max_seq_len=2048):
+    """Load every configured tower once, preserving the existing text loader."""
+    model_dir=Path(model_dir)
+    model=_infinilm.Gemma4ForCausalLM(str(model_dir/'config.json'),max_seq_len)
+    model.initialize_multimodal(str(model_dir/'config.json'))
+    config=_infinilm.gemma4_parse_config(str(model_dir/'config.json'))
+    expected=model.multimodal_expected_weights();skipped=[];loaded=0
+    with safe_open(str(model_dir/'model.safetensors'),framework='pt',device='cpu') as archive:
+        for name in archive.keys():
+            if name in expected:
+                t=archive.get_tensor(name)
+                if t.dtype!=torch.bfloat16:raise TypeError('Expected BF16 multimodal weight: '+name)
+                t=t.contiguous().reshape(expected[name])
+                model.allocate_multimodal_weight(name,list(t.shape))
+                model.copy_multimodal_weight(name,t.data_ptr(),0,t.numel()*2);loaded+=1
+            else:
+                m=re.fullmatch(r'model.language_model.layers\.(\d+)\.self_attn\.(k_proj|v_proj|k_norm|v_norm)\.weight',name)
+                if name=='lm_head.weight' and config['tie_word_embeddings']:skipped.append(name)
+                elif m and not config['layer_specs'][int(m[1])]['owns_kv']:skipped.append(name)
+                else:raise ValueError('Unaccounted checkpoint tensor: '+name)
+        raw=len(archive.keys())
+    if loaded!=len(expected) or loaded+len(skipped)!=raw:raise ValueError('Multimodal checkpoint ledger is incomplete')
+    audit=model.multimodal_audit()
+    audit['checkpoint_ledger']=dict(raw=raw,active=loaded,skipped_shared=len(skipped),
+        text=audit['text']['metax0_tensors'],vision=audit['vision']['weights']['metax0_tensors'] if audit['vision'] else 0,
+        audio=audit['audio']['weights']['metax0_tensors'] if audit['audio'] else 0)
+    print('GEMMA4_MULTIMODAL_RESIDENCY',json.dumps(audit),flush=True)
+    return model,audit

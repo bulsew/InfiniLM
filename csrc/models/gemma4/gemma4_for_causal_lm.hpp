@@ -1,10 +1,32 @@
 #pragma once
+#include "gemma4_audio_encoder.hpp"
 #include "gemma4_strict_decoder.hpp"
+#include "gemma4_vision_encoder.hpp"
 #include "models/infinilm_model.hpp"
 #include "models/models_registry.hpp"
 namespace gemma4 {
 class Gemma4ForCausalLM : public infinilm::InfinilmModel {
     Gemma4Config request_config_;
+    std::vector<std::shared_ptr<DeviceBuffer>> mm_buffers_;
+    gemma4_bf16 *mm_logits_ = nullptr;
+    bool multimodal_initialized_ = false;
+    Gemma4Weights &weight_owner(const std::string &);
+
+public:
+    std::shared_ptr<Gemma4VisionEncoder> vision_encoder;
+    std::shared_ptr<Gemma4AudioEncoder> audio_encoder;
+    std::vector<std::shared_ptr<DeviceBuffer>> generation_trace;
+    size_t vision_calls = 0, audio_calls = 0;
+    void initialize_multimodal(const std::string &);
+    std::map<std::string, std::vector<int64_t>> multimodal_expected_weights();
+    void allocate_multimodal_weight(const std::string &, const std::vector<int64_t> &);
+    void copy_multimodal_weight(const std::string &, uintptr_t, size_t, size_t);
+    nlohmann::json multimodal_audit();
+    void clear_multimodal_request();
+    void trim_multimodal(bool);
+    uintptr_t prefill_multimodal(const std::vector<int64_t> &, const std::vector<int> &, const std::vector<std::vector<int64_t>> &, const std::vector<std::vector<int64_t>> &);
+    std::vector<int64_t> decode_multimodal(int, const std::vector<int64_t> &, bool = false);
+    std::vector<int64_t> generate_multimodal(const std::vector<int64_t> &, const std::vector<int> &, const std::vector<std::vector<int64_t>> &, const std::vector<std::vector<int64_t>> &, int, const std::vector<int64_t> &);
 
 public:
     std::shared_ptr<StrictDecoder> require_decoder() const;

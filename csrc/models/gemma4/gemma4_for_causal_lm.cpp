@@ -64,8 +64,11 @@ Gemma4ForCausalLM::Gemma4ForCausalLM(infinilm::runtime::Runtime &rt, std::shared
         }
     }
 }
-void Gemma4ForCausalLM::reset_cache(int n) { require_decoder()->reset_cache(n); }
-void Gemma4ForCausalLM::trim_memory() { require_decoder()->trim_memory(); }
+void Gemma4ForCausalLM::reset_cache(int n) {
+    clear_multimodal_request();
+    require_decoder()->reset_cache(n);
+}
+void Gemma4ForCausalLM::trim_memory() { trim_multimodal(false); }
 nlohmann::json Gemma4ForCausalLM::memory_pool_stats() const { return pool_stats_json(require_decoder()->memory_pool->stats()); }
 void Gemma4ForCausalLM::reset_cache(const infinilm::cache::CacheConfig *cache, infinilm::global_state::ForwardContext &, infinilm::backends::AttentionBackend, const infinilm::engine::distributed::RankInfo &) {
     require_decoder();
@@ -159,6 +162,7 @@ std::vector<int64_t> Gemma4ForCausalLM::generate(const std::vector<int64_t> &ids
     if (max_new < 0 || ids.size() + max_new > size_t(decoder->capacity)) {
         throw std::runtime_error("generation exceeds linear cache capacity");
     }
+    clear_multimodal_request();
     decoder->reset_cursor_only();
     decoder->probes_enabled = false;
     hot_d2h_bytes = hot_d2h_calls = 0;
