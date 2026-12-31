@@ -189,7 +189,7 @@ Gemma4Config parse(const Json &root) {
         {"attention_chunk_size",12},{"attention_context_left",13},{"attention_context_right",0},
         {"attention_logit_cap",50.0},{"attention_invalid_logits_value",-1e9},{"use_clipped_linears",true},
         {"gradient_clipping",1e10},{"output_proj_dims",1536}});
-    c.has_vision_tower=!c.vision_config.is_null(); if(c.has_vision_tower) c.vision=VisionConfig::from_json(c.vision_config); c.has_audio_tower=!c.audio_config.is_null();
+    c.has_vision_tower=!c.vision_config.is_null(); if(c.has_vision_tower) c.vision=VisionConfig::from_json(c.vision_config); c.has_audio_tower=!c.audio_config.is_null(); if(c.has_audio_tower) c.audio=AudioConfig::from_json(c.audio_config);
     c.special_token_ids={{"pad_token_id",nullptr},{"bos_token_id",nullptr},{"eos_token_id",nullptr},
         {"boi_token_id",255999},{"eoi_token_id",258882},{"image_token_id",258880},{"video_token_id",258884},
         {"boa_token_id",256000},{"eoa_token_index",258883},{"eoa_token_id",nullptr},{"audio_token_id",258881}};
@@ -207,6 +207,54 @@ Gemma4Config parse(const Json &root) {
 }
 } // namespace
 
+AudioConfig AudioConfig::from_json(const nlohmann::json &j) {
+    AudioConfig a;
+    a.hidden_size=j.value("hidden_size",a.hidden_size);
+    a.num_hidden_layers=j.value("num_hidden_layers",a.num_hidden_layers);
+    a.num_attention_heads=j.value("num_attention_heads",a.num_attention_heads);
+    a.conv_kernel_size=j.value("conv_kernel_size",a.conv_kernel_size);
+    a.attention_chunk_size=j.value("attention_chunk_size",a.attention_chunk_size);
+    a.attention_context_left=j.value("attention_context_left",a.attention_context_left);
+    a.attention_context_right=j.value("attention_context_right",a.attention_context_right);
+    a.output_proj_dims=j.value("output_proj_dims",a.output_proj_dims);
+    a.subsampling_conv_channels=j.value("subsampling_conv_channels",a.subsampling_conv_channels);
+    a.residual_weight=j.value("residual_weight",a.residual_weight);
+    a.attention_logit_cap=j.value("attention_logit_cap",a.attention_logit_cap);
+    a.attention_invalid_logits_value=j.value("attention_invalid_logits_value",a.attention_invalid_logits_value);
+    a.rms_norm_eps=j.value("rms_norm_eps",a.rms_norm_eps);
+    a.gradient_clipping=j.value("gradient_clipping",a.gradient_clipping);
+    a.initializer_range=j.value("initializer_range",a.initializer_range);
+    a.use_clipped_linears=j.value("use_clipped_linears",a.use_clipped_linears);
+    a.hidden_act=j.value("hidden_act",a.hidden_act);
+    if(a.hidden_size<1||a.num_hidden_layers<1||a.num_attention_heads<1||a.hidden_size%a.num_attention_heads||
+       a.conv_kernel_size<1||a.attention_chunk_size<1||a.attention_context_left<2||a.attention_context_right!=0||a.attention_chunk_size+a.attention_context_left-1>256||
+       a.subsampling_conv_channels.size()!=2||a.subsampling_conv_channels[0]!=128||a.subsampling_conv_channels[1]<2||a.subsampling_conv_channels[1]>128||(a.subsampling_conv_channels[1]&(a.subsampling_conv_channels[1]-1))||
+       a.hidden_size%2||a.output_proj_dims<1||!std::isfinite(a.gradient_clipping)||a.gradient_clipping<=0||!std::isfinite(a.residual_weight)||a.hidden_act!="silu"||!std::isfinite(a.rms_norm_eps)||a.rms_norm_eps<=0||
+       !std::isfinite(a.attention_logit_cap)||a.attention_logit_cap<=0||a.attention_invalid_logits_value>=0)
+        throw std::runtime_error("[Gemma4Audio] unsupported/invalid audio configuration");
+    return a;
+}
+nlohmann::json AudioConfig::to_json() const {
+    nlohmann::json j;
+    j["hidden_size"]=hidden_size;
+    j["num_hidden_layers"]=num_hidden_layers;
+    j["num_attention_heads"]=num_attention_heads;
+    j["conv_kernel_size"]=conv_kernel_size;
+    j["attention_chunk_size"]=attention_chunk_size;
+    j["attention_context_left"]=attention_context_left;
+    j["attention_context_right"]=attention_context_right;
+    j["output_proj_dims"]=output_proj_dims;
+    j["subsampling_conv_channels"]=subsampling_conv_channels;
+    j["residual_weight"]=residual_weight;
+    j["attention_logit_cap"]=attention_logit_cap;
+    j["attention_invalid_logits_value"]=attention_invalid_logits_value;
+    j["rms_norm_eps"]=rms_norm_eps;
+    j["gradient_clipping"]=gradient_clipping;
+    j["initializer_range"]=initializer_range;
+    j["use_clipped_linears"]=use_clipped_linears;
+    j["hidden_act"]=hidden_act;
+    return j;
+}
 VisionConfig VisionConfig::from_json(const nlohmann::json &j) {
     VisionConfig v;
     v.hidden_size=j.value("hidden_size",v.hidden_size);
@@ -291,6 +339,7 @@ nlohmann::json Gemma4Config::to_json() const {
     FIELD(tie_word_embeddings); FIELD(hidden_activation); FIELD(rms_norm_eps);
     j["final_logit_softcapping"]=final_logit_softcapping ? nlohmann::json(*final_logit_softcapping) : nlohmann::json(nullptr);
     j["use_bidirectional_attention"]=use_bidirectional_attention ? nlohmann::json(*use_bidirectional_attention) : nlohmann::json(nullptr);
+    j["audio_spec"]=audio ? audio->to_json() : nlohmann::json(nullptr);
     j["vision_spec"]=vision ? vision->to_json() : nlohmann::json(nullptr);
     FIELD(has_vision_tower); FIELD(has_audio_tower); FIELD(text_config); FIELD(vision_config); FIELD(audio_config);
     FIELD(special_token_ids); FIELD(text_token_ids); FIELD(effective_token_ids); FIELD(raw_config);

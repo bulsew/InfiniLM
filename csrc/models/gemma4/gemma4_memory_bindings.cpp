@@ -30,19 +30,19 @@ struct MemoryHarness {
 }
 void bind_gemma4_model_memory(py::class_<gemma4::Gemma4ForCausalLM,std::shared_ptr<gemma4::Gemma4ForCausalLM>> &c) {
     using Model=gemma4::Gemma4ForCausalLM;
-    c.def("trim_memory",[](Model &m,bool release){m.decoder->trim_memory(release);},py::arg("release_dynamic")=false,py::call_guard<py::gil_scoped_release>())
+    c.def("trim_memory",[](Model &m,bool release){m.require_decoder()->trim_memory(release);},py::arg("release_dynamic")=false,py::call_guard<py::gil_scoped_release>())
      .def("memory_pool_stats",[](Model &m){return json(m.memory_pool_stats());})
-     .def("memory_plan",[](Model &m,int cap){return json(gemma4::make_memory_plan(m.decoder->config,cap,m.decoder->linear_reference).json());})
-     .def("memory_last_reset",[](Model &m){nlohmann::json r;{py::gil_scoped_release release;std::lock_guard<std::recursive_mutex> l(m.decoder->execution_mutex);r=m.decoder->last_reset_report;}return json(r);})
-     .def("materialize_memory_plan",[](Model &m){m.decoder->materialize_memory_plan();},py::call_guard<py::gil_scoped_release>())
+     .def("memory_plan",[](Model &m,int cap){return json(gemma4::make_memory_plan(m.require_decoder()->config,cap,m.require_decoder()->linear_reference).json());})
+     .def("memory_last_reset",[](Model &m){nlohmann::json r;{py::gil_scoped_release release;std::lock_guard<std::recursive_mutex> l(m.require_decoder()->execution_mutex);r=m.require_decoder()->last_reset_report;}return json(r);})
+     .def("materialize_memory_plan",[](Model &m){m.require_decoder()->materialize_memory_plan();},py::call_guard<py::gil_scoped_release>())
      .def("reset_cache_audited",[](Model &m,int cap,py::function observer){
-        auto &d=*m.decoder;
+        auto &d=*m.require_decoder();
         {py::gil_scoped_release release;d.reset_cache_with_observer(cap,[&](const nlohmann::json &r){py::gil_scoped_acquire acquire;observer(json(r));});}
      },py::arg("new_cap"),py::arg("after_trim"))
      .def("timed_reset_cache",[](Model &m,int cap){
         nlohmann::json result;
         {py::gil_scoped_release release;
-         auto &d=*m.decoder;std::lock_guard<std::recursive_mutex> lock(d.execution_mutex);
+         auto &d=*m.require_decoder();std::lock_guard<std::recursive_mutex> lock(d.execution_mutex);
          auto before=d.memory_pool->stats();bool fast=d.kv_cache&&d.capacity==cap;
          auto start=std::chrono::steady_clock::now();d.reset_cache(cap);
          gemma4::runtime_check(gemma4StreamSynchronize(d.stream),"timed reset completion");

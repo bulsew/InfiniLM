@@ -11,7 +11,7 @@ namespace {
 py::object json(const nlohmann::json &j) { return py::module_::import("json").attr("loads")(j.dump()); }
 nlohmann::json compare(gemma4::Gemma4ForCausalLM &model, const std::vector<int64_t> &ids, int steps) {
     using namespace gemma4;
-    auto &ring = *model.decoder;
+    auto &ring = *model.require_decoder();
     if (ring.linear_reference || steps < 1 || ids.size() + steps > size_t(ring.capacity)) {
         throw std::runtime_error("invalid ring/linear comparison request");
     }

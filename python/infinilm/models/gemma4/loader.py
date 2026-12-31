@@ -72,3 +72,37 @@ def load_vision_model(model_dir, tensors=None):
     audit=model.audit()
     assert audit['weights']['cpu_tensors'] == 0
     return model, audit
+
+
+def load_audio_model(model_dir):
+    """Load the independent audio tower and close the checkpoint tensor ledger."""
+    from .audio_request import validate_audio_request
+    model_dir=Path(model_dir)
+    validate_audio_request(model_dir/'config.json',audio_payload=True)
+    model=_infinilm.Gemma4AudioEncoder(str(model_dir/'config.json'))
+    expected=model.expected_weights()
+    with safe_open(str(model_dir/'model.safetensors'),framework='pt',device='cpu') as archive:
+        for name,shape in expected.items():
+            tensor=archive.get_tensor(name)
+            if tensor.dtype != torch.bfloat16:
+                raise TypeError('Expected BF16 audio tensor: '+name)
+            tensor=tensor.contiguous().reshape(shape)
+            model.allocate_weight_on_device(name,list(tensor.shape))
+            model.copy_weight_slice_h2d(name,tensor.data_ptr(),0,tensor.numel()*2)
+        keys=set(archive.keys())
+    config=_infinilm.gemma4_parse_config(str(model_dir/'config.json'))
+    text=_infinilm.Gemma4ForCausalLM(str(model_dir/'config.json'),16)
+    text_keys=set(text.expected_weights());del text
+    vision=_infinilm.Gemma4VisionEncoder(str(model_dir/'config.json'))
+    vision_keys=set(vision.expected_weights());del vision
+    remaining=keys-text_keys-vision_keys-set(expected)
+    for name in remaining:
+        m=re.fullmatch(r'model.language_model.layers\.(\d+)\.self_attn\.(k_proj|v_proj|k_norm|v_norm)\.weight',name)
+        if not m or config['layer_specs'][int(m[1])]['owns_kv']:
+            raise ValueError('Unaccounted checkpoint tensor: '+name)
+    counts=dict(raw=len(keys),text=len(text_keys),vision=len(vision_keys),audio=len(expected),skipped_shared=len(remaining))
+    assert sum(counts[k] for k in ['text','vision','audio','skipped_shared'])==counts['raw']
+    audit=model.audit();audit['checkpoint_ledger']=counts
+    audit['device_clipping_scalars']=sum(k.endswith(('input_min','input_max','output_min','output_max')) for k in expected)
+    print('GEMMA4_AUDIO_WEIGHT_RESIDENCY',json.dumps(audit),flush=True)
+    return model,audit

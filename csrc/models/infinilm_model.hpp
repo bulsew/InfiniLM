@@ -68,6 +68,8 @@ public:
         bool sample_all_positions{false};
         /// Reserved Gemma4 multimodal embeddings; empty for text requests.
         std::optional<std::vector<infinilm::runtime::Tensor>> gemma4_multimodal_payload;
+        /// Gemma4 audio payload is validated independently of image embeddings.
+        std::optional<infinilm::runtime::Tensor> gemma4_audio_features;
         size_t logical_kv_upper_bound{0};
         bool diffusion_preview{false};
         bool diffusion_expert_budget{false};

@@ -16,6 +16,7 @@
 | Step 4.2 | 已完成 | f55025f |
 | Step 4.3 | 已完成 | 1322f65 |
 | Step 5.1 | 已完成 | 5bd6736 |
+| Step 5.2 | 已完成 | 待回填 |
 
 ---
 
@@ -3207,3 +3208,379 @@ git ls-remote origin refs/heads/feat/gemma4-metax
 
 - **已就绪的输出物**：`Gemma4VisionEncoder`、`load_vision_model`、设备端二维RoPE/池化/标准化核函数、编码/独立注意力/内存审计/trim接口、统一六门禁脚本；真实16层视觉输出为BF16设备张量 `[N_soft_tokens,1536]`，27层测试按实际文本hidden_size投影。全部报告保留在 `build/gemma4-step5.1/`，工作日志持续保存在本文件。
 - **下一步计划**：Step 5.2先核实用户给定的后续任务及官方多模态Token插入契约，再连接视觉软Token与现有文本Prefill；运行前加载恢复脚本，先确认GPU基础计算正常。HPCC/Mars因没有SDK而未执行实机验证；27层预训练权重精度未执行；本步同步/重复PV计算开销尚未做吞吐优化。
+
+---
+
+# **工作日志：Step 5.2 — 12L Macaron Conformer 音频塔、HTK 前端与双重拒绝门禁**
+
+## **1. 基本信息**
+
+| 字段 | 内容 |
+| ---- | -------------------------------------- |
+| 所属阶段 | Phase 5（对应里程碑 M12–M13） |
+| 执行状态 | 已完成；六项门禁全部 PASS，实际运行完整历史回归链 |
+| 运行环境 | x86_64 / MetaX C550，板载 65536 MiB、SDK 可见 65120 MiB、Wavefront=64 / MACA 3.10.2.6 / Python 3.12.11 / mxcc 1.0.0，-x maca / PyTorch 2.10.0+metax3.10.2.6 / Transformers 5.24.1 / ABI=1 |
+| 前置依赖 | Step 5.1（确认已满足；源码 5bd6736、目录回填 014a606），以及 Step 2.2 公共算子、Step 4.3 复用池、Step 1.2 离线评测资产 |
+
+MACA 是沐曦 GPU 开发工具包，mxcc 是其中的 GPU 编译器，PyTorch 是本机张量运行库，Transformers 是官方参考模型所在的 Python 包。`mx-smi` 是显示沐曦设备状态和显存的命令行程序。实机执行日期为 2026-12-31 UTC。仓库为 `/data/InfiniLM`，分支为 `feat/gemma4-metax`，安装前缀为 `/data/.infini`，Python 环境为 `/data/.venvs/gemma4`。ABI 是编译产物之间的二进制接口约定；本步保持 `_GLIBCXX_USE_CXX11_ABI=1`。没有升级、替换或重新安装定制 PyTorch。HPCC/Mars 是另一套 GPU 开发工具链；当前机器没有该 SDK，本步未执行该栈验证。
+
+## **2. 这一步干了什么（目标与结果摘要）**
+
+- 实查 Transformers 官方音频源码和四款真实配置，按用户确认采用 320 点帧长、12×24 注意力上下文、13 项相对位置及逐帧过去窗口。
+- 新增独立 HTK Log-Mel 前端。HTK 是此处将频率换算到梅尔刻度的公式约定；14 组边界用例与官方前端、既有 Golden 数据逐元素相同，最大绝对误差均为 0。
+- 新增完整 12 层 Conformer 音频编码器。Conformer 是由前馈层、相对位置注意力和因果卷积组成的音频网络；真实权重和裁剪标量全部驻留 MetaX 设备，30 秒输入输出 750 个音频软 Token。
+- 新增 Python 与 C++ 独立拒绝路径，真实 31B、26B-A4B 配置共 20 项受控异常检查通过；新增统一验收脚本并运行历史回归。
+- 新增调用计数和 Prefill 缓存。Prefill 是请求首次处理输入的阶段，Decode 是后续逐步生成阶段；本步执行 8 步缓存复用模拟，未实现完整音频与文本嵌入合并生成。若不实现本步，后续音频 Prefill 首次调用原来不存在的 `Gemma4AudioEncoder` 会因缺少接口报 AttributeError，音频输入也无法得到设备端特征；无音频塔模型缺少明确的 `[Gemma4Audio]` 拒绝路径。
+
+## **3. 具体怎么干的（按执行顺序逐项记录）**
+
+### **3.1 恢复环境和基础冒烟**
+
+- **目的**：确认 GPU、编译接口及既有定制 Python 环境可用。
+- **执行命令**：下文远端命令均先执行同一恢复入口；验收脚本内部也会加载该脚本。
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  mx-smi
+  bash scripts/gemma4/validate_step5_2.sh > build/gemma4-step5.2/final-validation.log 2>&1
+  ```
+
+- **涉及文件与改动说明**：复用 `scripts/gemma4/env_setup.sh`，未修改；新入口先执行 BF16 矩阵乘法冒烟，再构建和测试。BF16 是 16 位浮点数据格式；FP32 是 32 位浮点格式。
+- **关键参数与决策依据**：`GEMMA4_SYNC_DEBUG=0`，所有显式 kernel 发射仍执行受检错误宏。原始输出 `GPU_BASIC_SMOKE_PASS 2.10.0+metax3.10.2.6 ABI=1 value= 16.0`；启动显存 `860 MiB`。
+
+### **3.2 核对官方公式和四模型音频配置**
+
+- **目的**：用实际源码、配置和张量确认计算规则，避免沿用任务描述中与当前版本不符的数值。
+- **执行命令**：
+
+  ```bash
+  sed -n '217,570p' /opt/conda/lib/python3.12/site-packages/transformers/models/gemma4/modeling_gemma4.py
+  sed -n '1940,2045p' /opt/conda/lib/python3.12/site-packages/transformers/models/gemma4/modeling_gemma4.py
+  sed -n '135,166p' /opt/conda/lib/python3.12/site-packages/transformers/models/gemma4/feature_extraction_gemma4.py
+  python3 -u tests/gemma4/test_step5_2_audio_conformer.py --mode formulas
+  ```
+
+- **涉及文件与改动说明**：RMSNorm 是按输入平方均值进行归一化的算子。`gemma4_config.hpp/.cpp` 增加结构化 `AudioConfig`；`audio_spec` 是导出的音频执行参数字典。四款配置逐项比较官方实例，E2B/E4B 各 17 项执行参数、全部 29 项原始序列化字段一致，31B/26B-A4B 的 `audio_config` 均为 `null`，`has_audio_tower=false`。名称只出现在测试和数据路径，C++ 模型目录没有按模型名分支。
+- **关键参数与决策依据**：下表行号均属于本机 Transformers 5.24.1 安装文件。LayerNorm 是减去特征均值后按方差归一化的算子；GLU 将特征分成两半，前一半乘以后一半的 sigmoid；SiLU 是 `x*sigmoid(x)` 激活算子；Softmax 将一行打分归一化为概率。
+
+| 公式/行为 | 官方文件与行号 | 实查结果及本步实现 |
+| --- | --- | --- |
+| 裁剪线性层 | `modeling_gemma4.py:167–193` | 输入裁剪→无偏置 Linear→输出裁剪；每层 10 个线性层各含 4 个设备裁剪标量 |
+| RMSNorm | `modeling_gemma4.py:196–214` | FP32 的平方均值加 epsilon 后取 -0.5 次幂，再乘输入和可选权重，最后 BF16 写回 |
+| 相对位置 | `modeling_gemma4.py:217–244` | `inv[i]=exp(-i*log(10000)/511)`；12 至 0 的位置值，共 13 项，前半 sin、后半 cos |
+| Q/K 缩放与 FP32 注意力 | `modeling_gemma4.py:247–350` | D=128；Q 乘 `D^(-0.5)/log(2)` 和 `softplus(per_dim_scale)`；K 乘 `log(1+e)/log(2)`；Q/K/V/R 打分用 FP32 |
+| 相对位移和 Soft-Cap | `modeling_gemma4.py:294–343` | 分块 AC+BD；移位索引为 `j-local_q`；`tanh(score/50)*50`，无效分数 -1e9，Softmax 为 FP32 |
+| 2 层下采样 | `modeling_gemma4.py:353–408` | 3×3、stride=2、对称 pad=1、无偏置 Conv2D，通道 LayerNorm + ReLU；有效长度逐层 ceil(L/2)，输入投影无偏置 |
+| Macaron 前馈 | `modeling_gemma4.py:411–443` | 裁剪→RMSNorm→Linear→SiLU→Linear→裁剪→RMSNorm→乘 0.5→加残差；前后各一组 |
+| 因果深度卷积 | `modeling_gemma4.py:447–518` | GLU→左补 4 零的 depthwise K=5→裁剪→RMSNorm→SiLU→Linear→加残差 |
+| 层顺序 | `modeling_gemma4.py:521–569` | FFN1→注意力与残差→LConv→FFN2→层尾 RMSNorm；有效帧尾部在本步设备路径中显式刷零 |
+| 实际可见窗口 | `modeling_gemma4.py:1940–1953,2014–2044` | `0 <= q-k < 12`，无未来帧；第 11 帧见 0–11，第 12 帧见 1–12 |
+| 音频输出投影 | `modeling_gemma4.py:1956–2045,2116–2140,2512–2534` | audio_tower.output_proj 含偏置→无权重 RMSNorm→embed_audio 无偏置投影到文本 H=1536；没有额外乘 sqrt(H) |
+| 前端 | `feature_extraction_gemma4.py:95–224` | 16 kHz、frame=320、hop=160、FFT=512、周期 Hann 窗、幅度频谱、128 个 HTK 三角滤波器、`log(mel+0.001)` |
+| HTK 频率换算 | `transformers/audio_utils.py:580,616,770` | `2595*log10(1+f/700)` 及其逆变换；滤波器不做面积归一化 |
+
+E2B 与 E4B 的全部原始音频配置相同，实际内容如下；两个大模型的该字段均为 `null`：
+
+```json
+{
+  "_name_or_path": "",
+  "architectures": null,
+  "attention_chunk_size": 12,
+  "attention_context_left": 13,
+  "attention_context_right": 0,
+  "attention_invalid_logits_value": -1000000000.0,
+  "attention_logit_cap": 50.0,
+  "chunk_size_feed_forward": 0,
+  "conv_kernel_size": 5,
+  "dtype": "bfloat16",
+  "gradient_clipping": 10000000000.0,
+  "hidden_act": "silu",
+  "hidden_size": 1024,
+  "id2label": {
+    "0": "LABEL_0",
+    "1": "LABEL_1"
+  },
+  "initializer_range": 0.02,
+  "is_encoder_decoder": false,
+  "label2id": {
+    "LABEL_0": 0,
+    "LABEL_1": 1
+  },
+  "model_type": "gemma4_audio",
+  "num_attention_heads": 8,
+  "num_hidden_layers": 12,
+  "output_attentions": false,
+  "output_hidden_states": false,
+  "output_proj_dims": 1536,
+  "problem_type": null,
+  "residual_weight": 0.5,
+  "return_dict": true,
+  "rms_norm_eps": 1e-06,
+  "subsampling_conv_channels": [
+    128,
+    32
+  ],
+  "use_clipped_linears": true
+}
+```
+
+用户已明确确认的三项差异：帧长采用官方 320 而非原描述 400；上下文采用 12×24、13 项位置表，而非 12×25、36 项；窗口采用官方逐帧过去可见性，而非块内双向。未修改 Golden 权重或放宽精度阈值。正式精度门禁比较每个完整特征矩阵的余弦；逐 Token 最小余弦另行记录，不混用两种指标。
+
+### **3.3 实现独立前端并核对 14 组边界**
+
+- **目的**：提供无 Transformers 运行依赖的确定性前端，准确处理短输入和 Padding。
+- **执行命令**：
+
+  ```bash
+  python3 -u tests/gemma4/test_step5_2_audio_conformer.py --mode frontend
+  ```
+
+- **涉及文件与改动说明**：`audio_frontend.py` 使用 NumPy 计算周期 Hann 窗、FFT、幅度谱、HTK 滤波器和自然对数，输出 float32 特征与布尔掩码。只有测试调用官方处理器作为参考。
+- **关键参数与决策依据**：波形左补 160 零，以 321 点窗口、160 点步幅展开，再取前 320 点分析。无末尾补齐时 `frames=max(0,floor((N-161)/160)+1)`；有效掩码检查窗口末端早于真实波形结束。滤波器和频谱中间结果保留与官方 NumPy 路径相同的精度，最后转 float32。全零静音使用 `+0.001` 防止 log(0)。周期窗的精确公式为 `w[n]=0.5-0.5*cos(2*pi*n/320)`，`n=0..319`。梅尔边界取 `m[i]=linspace(0,2595*log10(1+8000/700),130)`，再换算 `h[i]=700*(10**(m[i]/2595)-1)`；FFT 频率为 `b[k]=k*16000/512`。第 j 个三角滤波器为 `max(0,min((b[k]-h[j])/(h[j+1]-h[j]),(h[j+2]-b[k])/(h[j+2]-h[j+1])))`，`j=0..127`；先对幅度谱加权求和，再计算自然对数，未使用功率谱或面积归一化。
+
+| 用例 | 采样点数 | 实际帧数 | 有效帧数 | 对官方及 Golden 的 max_abs | 结论 |
+| --- | --- | --- | --- | --- | --- |
+| A_FE_01 | 160 | 0 | 0 | 0.0 | PASS |
+| A_FE_02 | 399 | 2 | 2 | 0.0 | PASS |
+| A_FE_03 | 400 | 2 | 2 | 0.0 | PASS |
+| A_FE_04 | 401 | 2 | 2 | 0.0 | PASS |
+| A_FE_05 | 559 | 3 | 3 | 0.0 | PASS |
+| A_FE_06 | 560 | 3 | 3 | 0.0 | PASS |
+| A_FE_07 | 561 | 3 | 3 | 0.0 | PASS |
+| A_FE_08 | 1599 | 9 | 9 | 0.0 | PASS |
+| A_FE_09 | 1600 | 9 | 9 | 0.0 | PASS |
+| A_FE_10 | 1601 | 10 | 10 | 0.0 | PASS |
+| A_FE_11 | 16000 | 99 | 99 | 0.0 | PASS |
+| A_FE_12 | 16000 | 99 | 99 | 0.0 | PASS |
+| A_FE_13 | 16000 | 99 | 99 | 0.0 | PASS |
+| A_FE_14 | 32000 | 199 | 199 | 0.0 | PASS |
+
+`max_abs` 是所有对应元素的最大绝对差。14/14 的特征和掩码均逐元素一致。
+
+### **3.4 实现设备端音频塔、数值对齐和资源清理**
+
+- **目的**：将真实音频权重串联为 MetaX 设备编码路径，并解决 BF16 舍入和归约顺序造成的层间误差。
+- **执行命令**：
+
+  ```bash
+  bash scripts/gemma4/build_infinilm.sh
+  python3 -u build/gemma4-step5.2/probe_case4_k_layout.py > build/gemma4-step5.2/case4-k-layout.log 2>&1
+  python3 -u build/gemma4-step5.2/check_norm.py > build/gemma4-step5.2/norm-random.log 2>&1
+  python3 -u build/gemma4-step5.2/test_long_workspace_sizes.py > build/gemma4-step5.2/long-workspace-sizes.log 2>&1
+  python3 -u build/gemma4-step5.2/check_conv_rms.py > build/gemma4-step5.2/conv-rms-random.log 2>&1
+  python3 -u build/gemma4-step5.2/probe_long_lconv.py > build/gemma4-step5.2/probe-long-conv-rms.log 2>&1
+  ```
+
+- **涉及文件与改动说明**：`gemma4_audio_encoder.*` 使用 mcDNN（MACA 的卷积运算库）运行两层 BF16 Conv2D、FP32 累加，并串联 12 层 Conformer。`gemma4_audio_kernels.*` 实现布局、Norm、激活、位置、掩码、卷积、注意力和 Token 校验核函数；`gemma4_audio_bindings.cpp` 暴露正式接口及公式测试入口。临时逐层张量探针已从正式音频编码器中删除。
+- **关键参数与决策依据**：线程块通常为 256，显式共享内存归约不依赖 Wavefront-32；FP32 QK、QR、PV 由 mcBLAS（MACA 矩阵计算库）执行，BF16 Linear 显式 `MCBLAS_COMPUTE_32F`、alpha/beta 为 float。K 物理布局采用 `[head,block,D,context]`；LConv 最后线性层使用列输入 TT GEMM。设备位置频率按实际官方 BF16 缓冲和角度舍入处理，未错误保留为全 FP32。
+
+所有应用分配的动态激活及 mcDNN 工作区进入 `ReusableMemoryPool`，这是 Step 4.3 已建立的设备缓冲复用对象。MACA 3.10.2.6 的 `mcblasSetWorkspace` 会改变 TT GEMM 的舍入顺序；独立测试从 256 B 到 256 MiB 和多个算法编号均复现。故 mcBLAS 内部工作区由 SDK 句柄管理，`trim_memory()` 销毁句柄后清理应用复用池；未将 SDK 内部分配伪称为池内分配。静态权重和位置常量保留，动态资源清理由 SMI 显存和 SDK 可用字节双重检查。
+
+正式公式测试的原始报告：
+
+```json
+{
+  "strided_conv_rms_max_abs": 0.0,
+  "strided_conv_rms_lengths": [
+    50,
+    63,
+    75,
+    100,
+    750
+  ],
+  "layernorm_relu_max_abs": 0.0,
+  "layernorm_test_rows": 100000,
+  "layernorm_repeats": 3,
+  "silu_max_abs": 0.0,
+  "glu_max_abs": 0.0,
+  "causal_depthwise_max_abs": 0.0,
+  "padding_poison_max_abs": 0.0,
+  "dynamic_relative_softcap_mask_softmax_max_abs": 0.0
+}
+```
+
+### **3.5 加载真实权重并核对全模型总账**
+
+- **目的**：保证编码器使用完整官方 BF16 音频权重，且原始 checkpoint 中没有未解释张量。
+- **执行命令**：
+
+  ```bash
+  python3 -u tests/gemma4/test_step5_2_audio_conformer.py --mode reference
+  env GEMMA4_SYNC_DEBUG=0 LD_PRELOAD="$PWD/build/gemma4-step5.2/libaudio_copy_guard.so" python3 -u tests/gemma4/test_step5_2_audio_conformer.py --mode real
+  ```
+
+- **涉及文件与改动说明**：`gemma4_weights.hpp/.cpp` 建立音频形状；`loader.py` 的 `load_audio_model` 使用 safetensors 的 `safe_open` 读取权重，随后通过张量 `data_ptr()` 直接上传，不经过 `.numpy()`。safetensors 是保存张量名称、形状和连续数据的文件格式。
+- **关键参数与决策依据**：音频 752 项、设备权重 `614368768 B`，480 个原始零维裁剪标量规范化为 `[1]`；`cpu_tensors=0`。位置频率常量另占 `2048 B`。本镜像的定制 PyTorch 通过 `cuda` 命名空间访问沐曦设备；实际硬件为 MetaX C550。官方参考使用完整 `from_pretrained` 模型、eager BF16，并与既有 Golden 再比较。
+
+| 总账分类 | 张量数 | 核验规则 |
+| --- | --- | --- |
+| 文本执行权重 | 540 | 原有文本 expected_weights |
+| 视觉执行权重 | 659 | 原有视觉 expected_weights |
+| 音频执行权重 | 752 | 12×62 项层权重 + 8 项下采样/输出/嵌入权重 |
+| 跳过的共享层冗余 | 60 | 逐名称确认属于不拥有 K/V 的共享层 |
+| 原始 checkpoint 合计 | 2011 | 540+659+752+60=2011，无未解释项 |
+
+### **3.6 Python 与 C++ 无音频塔拒绝、调用计数和缓存**
+
+- **目的**：让不支持音频的真实配置在进入文本执行前受控拒绝，同时保证同一请求不重复编码音频。
+- **执行命令**：
+
+  ```bash
+  env GEMMA4_SYNC_DEBUG=0 LD_PRELOAD="$PWD/build/gemma4-step5.2/libaudio_copy_guard.so" python3 -u tests/gemma4/test_step5_2_audio_conformer.py --mode rejection
+  ```
+
+- **涉及文件与改动说明**：`audio_request.py` 校验载荷及音频 Token；`gemma4_for_causal_lm.*` 的主机 Token 和真实设备 forward 路径独立拒绝，设备路径只复制 4 字节判定结果。`InfinilmModel::Input` 增加音频载荷字段。`metadata_only` 是仅解析真实配置、不分配文本权重与 KV 缓存的构造模式；`require_decoder()` 保护其他绑定，避免空指针访问。此模式用于验证大模型的入口拒绝，没有伪造其完整推理通过。
+- **关键参数与决策依据**：`audio_token_id=258881` 来自配置；Python 抛出含 `[Gemma4Audio]` 的 ValueError，C++ 抛 invalid_argument 并由绑定转换为 ValueError。测试禁止用普通 metadata-only 异常代替音频拒绝。`AudioPrefillState` 保存已编码张量，8 步模拟 Decode 只返回该张量，调用增量 0。
+
+| 真实配置及路径 | 原始受控异常 | 结论 |
+| --- | --- | --- |
+| 31B_python_payload | `[Gemma4Audio] audio input requested for a model without an audio tower` | PASS |
+| 31B_python_token | `[Gemma4Audio] audio input requested for a model without an audio tower` | PASS |
+| 31B_python_loader | `[Gemma4Audio] audio input requested for a model without an audio tower` | PASS |
+| 31B_native_constructor | `[Gemma4Audio] model has no audio tower` | PASS |
+| 31B_native_forward_token | `[Gemma4Audio] audio input requested for a model without an audio tower` | PASS |
+| 31B_native_forward_features | `[Gemma4Audio] audio input requested for a model without an audio tower` | PASS |
+| 31B_native_generate_token | `[Gemma4Audio] audio input requested for a model without an audio tower` | PASS |
+| 31B_native_generate_features | `[Gemma4Audio] audio input requested for a model without an audio tower` | PASS |
+| 31B_native_engine_token | `[Gemma4Audio] audio token in model without audio tower` | PASS |
+| 31B_native_engine_features | `[Gemma4Audio] audio input requested for a model without an audio tower` | PASS |
+| 26B-A4B_python_payload | `[Gemma4Audio] audio input requested for a model without an audio tower` | PASS |
+| 26B-A4B_python_token | `[Gemma4Audio] audio input requested for a model without an audio tower` | PASS |
+| 26B-A4B_python_loader | `[Gemma4Audio] audio input requested for a model without an audio tower` | PASS |
+| 26B-A4B_native_constructor | `[Gemma4Audio] model has no audio tower` | PASS |
+| 26B-A4B_native_forward_token | `[Gemma4Audio] audio input requested for a model without an audio tower` | PASS |
+| 26B-A4B_native_forward_features | `[Gemma4Audio] audio input requested for a model without an audio tower` | PASS |
+| 26B-A4B_native_generate_token | `[Gemma4Audio] audio input requested for a model without an audio tower` | PASS |
+| 26B-A4B_native_generate_features | `[Gemma4Audio] audio input requested for a model without an audio tower` | PASS |
+| 26B-A4B_native_engine_token | `[Gemma4Audio] audio token in model without audio tower` | PASS |
+| 26B-A4B_native_engine_features | `[Gemma4Audio] audio input requested for a model without an audio tower` | PASS |
+
+### **3.7 统一验收、日志和版本控制**
+
+- **目的**：让本步和历史能力一起可复验，并按单文件规范保存实测记录。
+- **执行命令**：
+
+  ```bash
+  python3 -m py_compile tests/gemma4/test_step5_2_audio_conformer.py python/infinilm/models/gemma4/audio_frontend.py python/infinilm/models/gemma4/audio_request.py
+  bash scripts/gemma4/validate_step5_2.sh > build/gemma4-step5.2/final-validation.log 2>&1
+  git diff --check
+  git add -A -- csrc/models/gemma4 python/infinilm/models/gemma4 csrc/models/infinilm_model.hpp csrc/pybind11/bindings.cc xmake.lua scripts/gemma4/validate_step5_2.sh tests/gemma4/test_step5_2_audio_conformer.py worklogs/WORKLOG.md
+  git diff --cached --stat
+  git commit -m "feat(gemma4): implement MetaX audio Conformer and acceptance gates"
+  git push origin feat/gemma4-metax
+  # 回填顶部目录表的源码提交号后：
+  git add worklogs/WORKLOG.md
+  git commit -m "docs: record Step 5.2 source commit"
+  git push origin feat/gemma4-metax
+  git rev-parse HEAD
+  git ls-remote origin refs/heads/feat/gemma4-metax
+  git status --porcelain
+  ```
+
+- **涉及文件与改动说明**：统一入口重建扩展、编译 LD_PRELOAD 监视器、运行 formulas/frontend/reference/real/rejection 五个模式，再真实执行 `validate_step5_1.sh` 及其嵌套历史链。LD_PRELOAD 是在进程启动时加载拷贝监视库的机制；它计数音频编码区间的 D2H（设备到主机）拷贝。各报告的生成时间必须晚于本轮基线，不能用旧 PASS 文件代替执行。`WORKLOG.md` 仅追加本节并更新目录表；`.gitignore` 已有 `!/scripts/gemma4/*.sh`，无需额外修改。
+- **关键参数与决策依据**：验收随机种子为 `20260404`，Torch 线程数为 `8`，启用确定性算法，关闭 cuDNN benchmark；MACA 编译显式使用 `-D_GLIBCXX_USE_CXX11_ABI=1 -ffp-contract=off`。安装命令实际为 `python3 -m pip install -e . --no-build-isolation --no-deps --disable-pip-version-check`。仅提交源码、测试、脚本和工作日志；构建目录、动态库、模型、评测二进制资产和诊断日志均不进入暂存区。Git 提交及远程核对结果由顶部目录表和收尾核验记录。
+
+## **4. 文件变更清单**
+
+| 文件路径 | 操作类型（新建/修改/删除） | 作用说明 |
+| ----- | -------------- | ---- |
+| `csrc/models/gemma4/gemma4_config.hpp` | 修改 | 声明 AudioConfig 的 17 项执行字段及可选 audio_spec。 |
+| `csrc/models/gemma4/gemma4_config.cpp` | 修改 | 解析、校验和序列化音频配置，保留原始配置字段。 |
+| `python/infinilm/models/gemma4/audio_frontend.py` | 新建 | 独立 NumPy HTK Log-Mel 前端及有效帧掩码。 |
+| `csrc/models/gemma4/kernels/gemma4_audio_kernels.h` | 新建 | 声明音频设备核函数入口。 |
+| `csrc/models/gemma4/kernels/gemma4_audio_kernels.maca` | 新建 | 布局转换、Welford LayerNorm、卷积 RMSNorm、位置编码、分块注意力、GLU/SiLU、因果深度卷积、残差、掩码与 Token 检查。 |
+| `csrc/models/gemma4/gemma4_audio_encoder.hpp` | 新建 | 声明音频编码器、权重、复用池、调用计数及清理接口。 |
+| `csrc/models/gemma4/gemma4_audio_encoder.cpp` | 新建 | 串联两层 mcDNN 卷积、12 层 Conformer 和音频投影，管理 SDK 句柄生命周期。 |
+| `csrc/models/gemma4/gemma4_audio_bindings.cpp` | 新建 | 暴露编码器和五类设备公式测试接口。 |
+| `csrc/models/gemma4/gemma4_weights.hpp` | 修改 | 增加音频权重描述模式。 |
+| `csrc/models/gemma4/gemma4_weights.cpp` | 修改 | 建立 752 项音频权重形状，480 个裁剪标量转为 [1]。 |
+| `python/infinilm/models/gemma4/loader.py` | 修改 | 增加 load_audio_model，通过 data_ptr 上传真实 BF16 权重并核对 2011 项总账。 |
+| `python/infinilm/models/gemma4/audio_request.py` | 新建 | Python 请求拒绝、音频编码入口和 AudioPrefillState 缓存。 |
+| `csrc/models/gemma4/gemma4_for_causal_lm.hpp` | 修改 | 声明独立音频校验、metadata_only 模式及安全 decoder 访问接口。 |
+| `csrc/models/gemma4/gemma4_for_causal_lm.cpp` | 修改 | 在 forward/generate 前独立拒绝不支持的音频请求，检查设备 Token。 |
+| `csrc/models/gemma4/gemma4_decoder_bindings.cpp` | 修改 | 暴露音频拒绝参数和真实引擎调用测试入口，保护 metadata_only 对象。 |
+| `csrc/models/gemma4/gemma4_cache_bindings.cpp` | 修改 | 通过 require_decoder 保护缓存操作。 |
+| `csrc/models/gemma4/gemma4_memory_bindings.cpp` | 修改 | 通过 require_decoder 保护内存与工作区操作。 |
+| `csrc/models/infinilm_model.hpp` | 修改 | Input 增加可选 gemma4_audio_features 音频载荷字段。 |
+| `csrc/pybind11/bindings.cc` | 修改 | 注册音频绑定。 |
+| `xmake.lua` | 修改 | 增加音频头文件构建依赖并链接 mcDNN。 |
+| `tests/gemma4/test_step5_2_audio_conformer.py` | 新建 | 五种测试模式，覆盖六项门禁需要的配置、前端、精度、拷贝、缓存、拒绝及清理检查。 |
+| `scripts/gemma4/validate_step5_2.sh` | 新建 | 可执行的统一验收入口，真实调用历史链并检查报告生成时间。 |
+| `worklogs/WORKLOG.md` | 修改 | 追加本节并在顶部目录表登记 Step 5.2；不创建独立 Step 文件。 |
+
+## **5. 验收测试与定量门禁核对**
+
+- **验证命令**：
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  bash scripts/gemma4/validate_step5_2.sh > build/gemma4-step5.2/final-validation.log 2>&1
+  cat build/gemma4-step5.2/acceptance.json
+  git submodule foreach --recursive 'test -z "$(git status --porcelain)"'
+  git -C third_party/InfiniCore status --porcelain
+  mx-smi
+  ```
+
+- **门禁核对表**：
+
+| 序号 | 验收项 | 目标标准 | 实测结果（附关键原始输出） | 结论 |
+| -- | --- | ---- | ------------- | ----------- |
+| 1 | 官方公式与四配置 | 配置逐项一致，关键公式断言通过 | E2B/E4B 各 17 项执行字段和 29 项原始字段匹配；两大模型 audio_config=null；公式与独立设备检查全部通过 | PASS |
+| 2 | HTK 前端 | 14/14，帧数/掩码一致，max_abs=0 | `STEP_5_2_FRONTEND_PASS`；14/14，全部 0.0 | PASS |
+| 3 | 真实编码、30 秒、零拷贝与复用 | 五例矩阵 cos>0.9999，750 Token，D2H=0，Prefill=1/Decode 增量=0，trim 显存偏差≤2 MiB | 最小 feature cos=1.0000000000000000，最小 tower cos=1.0000000000000000；480000→2999→750；5 例 D2H=0；动态池归零 | PASS |
+| 4 | 双重拒绝 | 两配置各路径均受控异常、零崩溃/泄漏 | `STEP_5_2_REJECTION_PASS 20`，显存 880→880 MiB | PASS |
+| 5 | 静态约束与历史回归 | 禁止字符串 0、发射 100% 受检、历史链通过、子模块干净 | CPU/模型名匹配均 0；49/49 发射紧跟受检宏；`STEP_5_1_ALL_6_GATES_PASS`；递归子模块检查返回 0 | PASS |
+| 6 | 进程退出显存 | 860 MiB，偏差≤2 MiB | `860→860 MiB` | PASS |
+
+真实特征精度表（cos_sim 为完整矩阵展平后的余弦相似度；最大绝对误差列依次为投影特征/音频塔输出）：
+
+| 用例 | 采样点数 | Mel 帧/有效帧 | 软 Token | 特征 cos_sim | 音频塔 cos_sim | max_abs（特征/塔） | 结论 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| A_E2E_01 | 32000 | 199/199 | 50 | 1.0000000000000000 | 1.0000000000000000 | 0.0 / 0.0 | PASS |
+| A_E2E_02 | 40000 | 250/249 | 63 | 1.0000000000000000 | 1.0000000000000000 | 0.0 / 0.0 | PASS |
+| A_E2E_03 | 48000 | 299/299 | 75 | 1.0000000000000000 | 1.0000000000000000 | 0.0 / 0.0 | PASS |
+| A_E2E_04 | 64000 | 399/399 | 100 | 1.0000000000000000 | 1.0000000000000002 | 0.0 / 0.0 | PASS |
+| A_LONG_30S | 480000 | 2999/2999 | 750 | 1.0000000000000009 | 1.0000000000000016 | 0.0 / 0.0 | PASS |
+
+A_E2E_02 按官方默认的 128 采样点倍数补齐到 40064 点，因此物理 Mel 帧数为 250、有效帧为 249，两层下采样后为 63 个有效 Token。其他四例的物理帧与有效帧相等。
+
+每 Token 最小特征余弦为 `0.9999999999999997`，仅作为额外诊断。A_E2E_01 同时与 `golden_micro_E2B.safetensors` 的音频塔张量比较。30 秒用例为真实 480000 个采样点，没有截断音频或减少层数。
+
+静态权重及运行时模块预热后基线为 `2276 MiB`，SDK 可用字节为 `65212080128`。下表均在删除调用方临时张量、清理 Torch 缓存并执行 `trim_memory()` 后测量，动态池空闲字节为 0：
+
+| 用例 | 编码 D2H 字节 | Prefill 调用 | 模拟 Decode 步数 | Decode 调用增量 | trim 后显存 MiB | trim 后 SDK 可用字节 |
+| --- | --- | --- | --- | --- | --- | --- |
+| A_E2E_01 | 0 | 1 | 8 | 0 | 2276 | 65212080128 |
+| A_E2E_02 | 0 | 1 | 8 | 0 | 2276 | 65212080128 |
+| A_E2E_03 | 0 | 1 | 8 | 0 | 2276 | 65212080128 |
+| A_E2E_04 | 0 | 1 | 8 | 0 | 2276 | 65212080128 |
+| A_LONG_30S | 0 | 1 | 8 | 0 | 2276 | 65212080128 |
+
+最终输出为 `STEP_5_2_ALL_6_GATES_PASS`。当前只实机验证 MACA/MetaX；Mars 未执行。音频 Prefill/Decode 检查包含明确的缓存复用模拟，不代表已完成端到端音频文本联合生成。
+
+## **6. 遇到的问题与解决记录**
+
+- **报错现象**：初期卷积及激活的 BF16 舍入差异在 12 层中放大；A_E2E_04 曾出现特征 cos `0.9996860753518207`，未达标。
+- **直接原因**：手写 im2col 卷积路径、SiLU/GLU 的除法与倒数运算顺序、Soft-Cap 乘倒数以及注意力 K 的物理布局与实际官方执行不同。用连续化张量重算 AC 曾掩盖原始 forward 的差异。
+- **处理方法**：采用与官方相同的 mcDNN NCHW 卷积；SiLU 使用硬件快速倒数、GLU 使用先求普通倒数再乘；Soft-Cap 保持普通运行时除法；直接捕获官方 matmul 输出，按 `[head,block,D,context]` 打包 K。修复后 A_E2E_04 曾提高到 `0.9999464000189979`；最终正式数据见第 5 节。
+
+- **报错现象**：30 秒正式测试初次输出特征 cos `0.9991706684744452`，失败；LayerNorm 偶发产生大幅偏差。
+- **直接原因**：共享内存在其他 Wavefront 读完均值之前被复用；简单两遍方差计算也未对齐官方 vec2 Welford 顺序。
+- **处理方法**：先补同步屏障，再改为显式共享内存 Welford 归约。Welford 是逐项更新均值与方差的计算方法；100000×32、100000×128、各重复 3 次对照检查纳入正式测试，误差 0。
+
+- **报错现象**：同一 750×1024 线性层在自设 BLAS 工作区时出现 142 个 BF16 值差异；整塔仍失败。改用 SDK 内部工作区后特征 cos 提高到 `0.9998379926804633`，仍未达 0.9999。
+- **直接原因**：`mcblasSetWorkspace` 改变 TT GEMM 的内部路径；随后最早的剩余误差位于第二层 LConv 后的 RMSNorm，来自列布局下不同的 MeanOps 归约顺序。
+- **处理方法**：使用由 SDK 句柄管理且由 trim 销毁释放的内部工作区；新增 `audio_conv_rmsnorm`，按当前设备参数及官方 strided MeanOps 的线程组/分组累加顺序计算。50/63/75/100/750 帧独立对照均 diff=0，完整 30 秒诊断输出 feature/tower max_abs 均 0；最终使用无诊断探针的正式版本重新验收。
+
+- **报错现象**：首次实测清理后显存比未充分预热的基线高约 12 MiB；拒绝测试也曾多约 8 MiB。
+- **直接原因**：首次执行 Torch 指标转换、原生 Token 检查及张量填充时，驱动加载的设备程序仍驻留进程；当时的基线未包含这些一次性资源。
+- **处理方法**：按全部真实形状预热编码和指标运算；拒绝测试预热完全相同的设备检查和填充路径，然后重新测静态基线；仍同时检查进程退出回到 860 MiB，未通过放宽 2 MiB 阈值处理。
+
+- **报错现象**：开发中曾有参考脚本错误恢复 FP32 位置频率、测试缺少监视模块绑定、GLU 广播维度错误、诊断包遗漏导入；新增 kernel 首次编译报 `use of undeclared identifier 'runtime_check'`。
+- **直接原因**：临时参考与实际 BF16 模型不一致，诊断代码存在导入/形状问题；kernel 编译单元未声明 host 编码器的状态检查函数。
+- **处理方法**：改用完整官方 BF16 `from_pretrained` 并与 Golden 精确核对；修正导入、形状及参考张量布局；SDK 属性查询改为独立返回码检查。失败日志保存在忽略的 `build/gemma4-step5.2/` 中，没有将这些失败记为 PASS。
+
+## **7. 下一步衔接**
+
+- **已就绪的输出物**：可独立加载和执行的 `Gemma4AudioEncoder`、`load_audio_model`、独立音频前端、音频请求双重拒绝、音频缓存及调用计数、公式/边界/精度测试、统一验收入口，以及本步实际报告。
+- **下一步计划**：按下一条正式 Step 指令接入多模态请求；首先复核本步六项门禁、真实配置、权重路径和显存基线，再实现音频软 Token 与文本输入的实际合并。当前不宣称该合并已实现；视觉与音频在同一请求中的交替/联合编码尚未执行，接入时需同时复核 SDK 工作区交互。

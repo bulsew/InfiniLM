@@ -45,8 +45,21 @@ struct VisionConfig {
     static VisionConfig from_json(const nlohmann::json &);
     nlohmann::json to_json() const;
 };
+struct AudioConfig {
+    int hidden_size=1024, num_hidden_layers=12, num_attention_heads=8;
+    int conv_kernel_size=5, attention_chunk_size=12, attention_context_left=13, attention_context_right=0;
+    int output_proj_dims=1536;
+    std::vector<int> subsampling_conv_channels{128,32};
+    double residual_weight=.5, attention_logit_cap=50., attention_invalid_logits_value=-1e9;
+    double rms_norm_eps=1e-6, gradient_clipping=1e10, initializer_range=.02;
+    bool use_clipped_linears=true;
+    std::string hidden_act="silu";
+    static AudioConfig from_json(const nlohmann::json &);
+    nlohmann::json to_json() const;
+};
 struct Gemma4Config {
     std::optional<VisionConfig> vision;
+    std::optional<AudioConfig> audio;
 
     int hidden_size = 0, vocab_size = 0, num_hidden_layers = 0;
     int intermediate_size = 0, max_position_embeddings = 0;

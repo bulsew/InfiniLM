@@ -38,7 +38,30 @@ DeviceBuffer::~DeviceBuffer() {
         if(pool) {pool->deallocate(data);} else {gemma4Free(data);}
     }
 }
-Gemma4Weights::Gemma4Weights(const Gemma4Config &c, bool vision_only) {
+Gemma4Weights::Gemma4Weights(const Gemma4Config &c, bool vision_only, bool audio_only) {
+    if(audio_only) {
+        if(!c.audio) throw std::invalid_argument("[Gemma4Audio] model has no audio tower");
+        const auto &a=*c.audio;int H=a.hidden_size,F=4*H,D=H/a.num_attention_heads;
+        auto add=[&](const std::string &n,std::vector<int64_t> shape){expected["model.audio_tower."+n]=shape;};
+        auto linear=[&](const std::string &n,int O,int I){add(n+".linear.weight",{O,I});
+            if(a.use_clipped_linears)for(auto bound:{"input_min","input_max","output_min","output_max"})add(n+"."+bound,{1});};
+        int in=1;
+        for(int i=0;i<2;++i){int out=a.subsampling_conv_channels[i];auto n="subsample_conv_projection.layer"+std::to_string(i)+".";
+            add(n+"conv.weight",{out,in,3,3});add(n+"norm.weight",{out});in=out;}
+        add("subsample_conv_projection.input_proj_linear.weight",{H,32*in});
+        for(int i=0;i<a.num_hidden_layers;++i){auto n="layers."+std::to_string(i)+".";
+            for(auto f:{"feed_forward1.","feed_forward2."}){linear(n+f+"ffw_layer_1",F,H);linear(n+f+"ffw_layer_2",H,F);
+                add(n+f+"pre_layer_norm.weight",{H});add(n+f+"post_layer_norm.weight",{H});}
+            for(auto f:{"q_proj","k_proj","v_proj","post"})linear(n+"self_attn."+f,H,H);
+            add(n+"self_attn.relative_k_proj.weight",{H,H});add(n+"self_attn.per_dim_scale",{D});
+            linear(n+"lconv1d.linear_start",2*H,H);linear(n+"lconv1d.linear_end",H,H);
+            add(n+"lconv1d.depthwise_conv1d.weight",{H,1,a.conv_kernel_size});
+            for(auto norm:{"norm_pre_attn","norm_post_attn","norm_out","lconv1d.pre_layer_norm","lconv1d.conv_norm"})add(n+norm+".weight",{H});
+        }
+        add("output_proj.weight",{a.output_proj_dims,H});add("output_proj.bias",{a.output_proj_dims});
+        expected["model.embed_audio.embedding_projection.weight"]={c.hidden_size,a.output_proj_dims};
+        return;
+    }
     if(vision_only) {
         if(!c.vision) throw std::runtime_error("vision configuration is absent");
         const auto &v=*c.vision;

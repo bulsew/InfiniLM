@@ -1,0 +1,323 @@
+#include "gemma4_audio_kernels.h"
+#include <algorithm>
+#include <cmath>
+namespace gemma4 {
+namespace {
+constexpr int B = 256;
+unsigned grid(size_t n) { return std::min<size_t>((n + B - 1) / B, 4096); }
+__device__ float sigmoid(float v) {
+#if defined(USE_HPCC_MARS) || defined(__HPCC__)
+    return 1.f / (1.f + expf(-v));
+#else
+    return __builtin_mxc_rcpf(1.f + __expf(-v));
+#endif
+}
+__global__ void check_ids_k(const int64_t *ids, size_t n, int64_t token, int *flag) {
+    for (size_t i = size_t(blockIdx.x) * B + threadIdx.x; i < n; i += size_t(B) * gridDim.x) {
+        if (ids[i] == token) {
+            atomicExch(flag, 1);
+        }
+    }
+}
+__global__ void transpose_k(const gemma4_bf16 *x, gemma4_bf16 *y, int rows, int cols) {
+    for (size_t i = size_t(blockIdx.x) * B + threadIdx.x; i < size_t(rows) * cols; i += size_t(B) * gridDim.x) {
+        y[(i % cols) * rows + i / cols] = x[i];
+    }
+}
+__global__ void layout_k(const gemma4_bf16 *x, gemma4_bf16 *y, int T, int F, int C, int valid, bool to_nchw) {
+    for (size_t i = size_t(blockIdx.x) * B + threadIdx.x; i < size_t(T) * F * C; i += size_t(B) * gridDim.x) {
+        int c = i % C, f = (i / C) % F, t = i / (C * F);
+        size_t j = (size_t(c) * T + t) * F + f;
+        if (to_nchw) {
+            y[j] = t < valid ? x[i] : f32_to_bf16(0);
+        } else {
+            y[i] = x[j];
+        }
+    }
+}
+__global__ void cast_k(const float *x, const gemma4_bf16 *b, gemma4_bf16 *y, size_t n, int H) {
+    for (size_t i = size_t(blockIdx.x) * B + threadIdx.x; i < n; i += size_t(B) * gridDim.x) {
+        y[i] = f32_to_bf16(x[i] + (b ? bf16_to_f32(b[i % H]) : 0.f));
+    }
+}
+// Match MACA's two-values-per-lane Welford LayerNorm, using shared
+// memory instead of subgroup shuffles so every synchronization is explicit.
+__device__ float audio_recip(float x) {
+#if defined(USE_HPCC_MARS) || defined(__HPCC__)
+    return 1.f / x;
+#else
+    return __builtin_mxc_rcpf(x);
+#endif
+}
+__global__ void layernorm_k(gemma4_bf16 *x, const gemma4_bf16 *w, int rows, int C, float eps) {
+    __shared__ float means[B], sums[B], counts[B];
+    int row = blockIdx.x, t = threadIdx.x, lanes = C / 2;
+    float mean = 0, sum = 0, count = 0;
+    if (t < lanes) {
+        for (int j = 0; j < 2; ++j) {
+            float v = bf16_to_f32(x[size_t(row) * C + t * 2 + j]);
+            float delta = v - mean;
+            count += 1.f;
+            mean = mean + delta * audio_recip(count);
+            sum = sum + delta * (v - mean);
+        }
+    }
+    means[t] = mean;
+    sums[t] = sum;
+    counts[t] = count;
+    __syncthreads();
+    for (int k = lanes / 2; k; k /= 2) {
+        float m = 0, ss = 0, n = 0;
+        if (t < k) {
+            float total = counts[t] + counts[t + k];
+            float delta = means[t] - means[t + k];
+            float frac = counts[t] * audio_recip(total);
+            m = means[t + k] + delta * frac;
+            ss = sums[t + k] + sums[t] + delta * delta * counts[t + k] * frac;
+            n = total;
+        }
+        __syncthreads();
+        if (t < k) {
+            means[t] = m;
+            sums[t] = ss;
+            counts[t] = n;
+        }
+        __syncthreads();
+    }
+    float inv = rsqrtf(sums[0] * audio_recip(float(C)) + eps);
+    if (t < C) {
+        float v = bf16_to_f32(x[size_t(row) * C + t]);
+        auto z = f32_to_bf16(bf16_to_f32(w[t]) * (inv * (v - means[0])));
+        x[size_t(row) * C + t] = bf16_to_f32(z) > 0 ? z : f32_to_bf16(0);
+    }
+}
+// op0: SiLU, op1: GLU, op2: BF16 scale then residual, op3: mask/clamp.
+__global__ void point_k(const gemma4_bf16 *x, const gemma4_bf16 *b, gemma4_bf16 *y, int T, int H, int op, float scale, int valid) {
+    for (size_t i = size_t(blockIdx.x) * B + threadIdx.x; i < size_t(T) * H; i += size_t(B) * gridDim.x) {
+        int row = i / H, col = i % H;
+        float v = bf16_to_f32(x[op == 1 ? size_t(row) * 2 * H + col : i]);
+        if (op == 0) {
+            v = v * sigmoid(v);
+        } else if (op == 1) {
+            v = v * (1.f / (1.f + expf(-bf16_to_f32(x[size_t(row) * 2 * H + H + col]))));
+        } else if (op == 2) {
+            v = bf16_to_f32(f32_to_bf16(v * scale)) + bf16_to_f32(b[i]);
+        } else if (op == 3) {
+            v = row >= valid ? 0.f : fminf(scale, fmaxf(-scale, v));
+        }
+        y[i] = f32_to_bf16(v);
+    }
+}
+// Preserve the installed MACA strided MeanOps accumulation order used after
+// the channel-first depthwise convolution, without changing application layout.
+__global__ void conv_rms_k(const gemma4_bf16 *x, const gemma4_bf16 *w, gemma4_bf16 *y, int T, int H, float eps, int lanes, int groups) {
+    extern __shared__ float partial[];
+    int row = blockIdx.x, t = threadIdx.x, n = lanes * groups;
+    for (int i = t; i < n; i += B) {
+        float sum = 0;
+        for (int d = i; d < H; d += n) {
+            float v = bf16_to_f32(x[size_t(row) * H + d]);
+            sum += v * v;
+        }
+        partial[i] = sum;
+    }
+    __syncthreads();
+    for (int k = lanes / 2; k; k /= 2) {
+        for (int i = t; i < n; i += B) {
+            if (i % lanes < k) {
+                partial[i] += partial[i + k];
+            }
+        }
+        __syncthreads();
+    }
+    float sum = 0;
+    if (t < lanes) {
+        for (int g = t; g < groups; g += lanes) {
+            sum += partial[g * lanes];
+        }
+    }
+    __syncthreads();
+    if (t < lanes) {
+        partial[t] = sum;
+    }
+    __syncthreads();
+    for (int k = lanes / 2; k; k /= 2) {
+        if (t < k) {
+            partial[t] += partial[t + k];
+        }
+        __syncthreads();
+    }
+    float inv = rsqrtf(partial[0] * (1.f / H) + eps);
+    for (int d = t; d < H; d += B) {
+        y[size_t(row) * H + d] = f32_to_bf16(bf16_to_f32(x[size_t(row) * H + d]) * inv * bf16_to_f32(w[d]));
+    }
+}
+__global__ void depth_k(const gemma4_bf16 *x, const gemma4_bf16 *w, gemma4_bf16 *y, int T, int H, int K, int valid) {
+    for (size_t i = size_t(blockIdx.x) * B + threadIdx.x; i < size_t(T) * H; i += size_t(B) * gridDim.x) {
+        int row = i / H, c = i % H;
+        float v = 0;
+        for (int k = 0; k < K; ++k) {
+            int t = row - K + 1 + k;
+            if (t >= 0 && t < valid) {
+                v = fmaf(bf16_to_f32(x[size_t(t) * H + c]), bf16_to_f32(w[c * K + k]), v);
+            }
+        }
+        y[i] = f32_to_bf16(v);
+    }
+}
+__global__ void positions_k(gemma4_bf16 *y, const float *inv, int P, int H) {
+    for (size_t i = size_t(blockIdx.x) * B + threadIdx.x; i < size_t(P) * H; i += size_t(B) * gridDim.x) {
+        int d = i % H;
+        float angle = bf16_to_f32(f32_to_bf16(float(P - 1 - i / H) * inv[d % (H / 2)]));
+        y[i] = f32_to_bf16(d < H / 2 ? sinf(angle) : cosf(angle));
+    }
+}
+__global__ void pack_attention_k(const gemma4_bf16 *q, const gemma4_bf16 *k, const gemma4_bf16 *v, const gemma4_bf16 *r, const gemma4_bf16 *w, float *qp, float *kp, float *vp, float *rp, int T, int heads, int D, int chunk, int left, float qs, float ks) {
+    int blocks = (T + chunk - 1) / chunk, C = chunk + left - 1, P = C / 2 + 1;
+    for (size_t i = size_t(blockIdx.x) * B + threadIdx.x; i < size_t(heads) * blocks * C * D; i += size_t(B) * gridDim.x) {
+        int d = i % D, j = (i / D) % C, block = (i / (D * C)) % blocks, head = i / (size_t(D) * C * blocks), key = block * chunk - left + 1 + j;
+        kp[(size_t(head) * blocks + block) * C * D + d * C + j] = key >= 0 && key < T ? bf16_to_f32(k[(size_t(key) * heads + head) * D + d]) * ks : 0;
+        vp[i] = key >= 0 && key < T ? bf16_to_f32(v[(size_t(key) * heads + head) * D + d]) : 0;
+    }
+    for (size_t i = size_t(blockIdx.x) * B + threadIdx.x; i < size_t(heads) * blocks * chunk * D; i += size_t(B) * gridDim.x) {
+        int d = i % D, j = (i / D) % chunk, block = (i / (D * chunk)) % blocks, head = i / (size_t(D) * chunk * blocks), row = block * chunk + j;
+        float scale = bf16_to_f32(f32_to_bf16(log1pf(expf(bf16_to_f32(w[d])))));
+        float x = row < T ? bf16_to_f32(q[(size_t(row) * heads + head) * D + d]) * qs : 0;
+        qp[i] = x * scale;
+    }
+    for (size_t i = size_t(blockIdx.x) * B + threadIdx.x; i < size_t(heads) * P * D; i += size_t(B) * gridDim.x) {
+        int d = i % D, j = (i / D) % P, head = i / (D * P);
+        rp[i] = bf16_to_f32(r[(size_t(j) * heads + head) * D + d]);
+    }
+}
+__global__ void score_epilogue_k(float *ac, const float *bd, int T, int heads, int chunk, int left, int valid, float cap, float invalid) {
+    int blocks = (T + chunk - 1) / chunk, C = chunk + left - 1, P = C / 2 + 1;
+    for (size_t i = size_t(blockIdx.x) * B + threadIdx.x; i < size_t(heads) * blocks * chunk * C; i += size_t(B) * gridDim.x) {
+        int j = i % C, local = (i / C) % chunk, block = (i / (C * chunk)) % blocks, head = i / (size_t(C) * chunk * blocks), row = block * chunk + local, key = block * chunk - left + 1 + j, ri = j - local;
+        float pos = ri >= 0 && ri < P ? bd[((size_t(head) * blocks + block) * chunk + local) * P + ri] : 0;
+        float z = tanhf((ac[i] + pos) / cap) * cap;
+        if (key < 0 || key >= valid || row >= valid || row - key < 0 || row - key >= left - 1) {
+            z = invalid;
+        }
+        ac[i] = z;
+    }
+}
+__global__ void unpack_attention_k(const float *x, gemma4_bf16 *y, int T, int heads, int D, int chunk, int valid) {
+    int blocks = (T + chunk - 1) / chunk;
+    for (size_t i = size_t(blockIdx.x) * B + threadIdx.x; i < size_t(T) * heads * D; i += size_t(B) * gridDim.x) {
+        int d = i % D, head = (i / D) % heads, row = i / (heads * D);
+        y[i] = f32_to_bf16(row < valid ? x[((size_t(head) * blocks + row / chunk) * chunk + row % chunk) * D + d] : 0);
+    }
+}
+__global__ void softmax_k(float *s, int rows, int C) {
+    __shared__ float v[B];
+    int row = blockIdx.x, t = threadIdx.x;
+    float x = t < C ? s[size_t(row) * C + t] : -INFINITY;
+    v[t] = x;
+    __syncthreads();
+    for (int k = B / 2; k; k /= 2) {
+        if (t < k) {
+            v[t] = fmaxf(v[t], v[t + k]);
+        }
+        __syncthreads();
+    }
+    float e = t < C ? __expf(x - v[0]) : 0;
+    __syncthreads();
+    v[t] = e;
+    __syncthreads();
+    for (int k = B / 2; k; k /= 2) {
+        if (t < k) {
+            v[t] += v[t + k];
+        }
+        __syncthreads();
+    }
+#if defined(USE_HPCC_MARS) || defined(__HPCC__)
+    float inv = 1.f / v[0];
+#else
+    float inv = __builtin_mxc_rcpf(v[0]);
+#endif
+    if (t < C) {
+        s[size_t(row) * C + t] = e * inv;
+    }
+}
+
+} // namespace
+void audio_check_ids(const int64_t *ids, size_t n, int64_t token, int *flag, gemma4Stream_t s) {
+    check_ids_k<<<grid(n), B, 0, s>>>(ids, n, token, flag);
+    GEMMA4_CHECK_KERNEL_LAUNCH(s, "audio unsupported token detection");
+}
+void audio_transpose_rows(const gemma4_bf16 *x, gemma4_bf16 *y, int rows, int cols, gemma4Stream_t s) {
+    transpose_k<<<grid(size_t(rows) * cols), B, 0, s>>>(x, y, rows, cols);
+    GEMMA4_CHECK_KERNEL_LAUNCH(s, "audio column-major linear input");
+}
+void audio_layout(const gemma4_bf16 *x, gemma4_bf16 *y, int T, int F, int C, int valid, bool to_nchw, gemma4Stream_t s) {
+    layout_k<<<grid(size_t(T) * F * C), B, 0, s>>>(x, y, T, F, C, valid, to_nchw);
+    GEMMA4_CHECK_KERNEL_LAUNCH(s, "audio masked convolution layout");
+}
+void audio_cast(const float *x, const gemma4_bf16 *b, gemma4_bf16 *y, size_t n, int H, gemma4Stream_t s) {
+    cast_k<<<grid(n), B, 0, s>>>(x, b, y, n, H);
+    GEMMA4_CHECK_KERNEL_LAUNCH(s, "audio FP32 to BF16");
+}
+void audio_layernorm_relu(gemma4_bf16 *x, const gemma4_bf16 *w, int rows, int C, float eps, gemma4Stream_t s) {
+    layernorm_k<<<rows, B, 0, s>>>(x, w, rows, C, eps);
+    GEMMA4_CHECK_KERNEL_LAUNCH(s, "audio Conv2D LayerNorm ReLU");
+}
+void audio_pointwise(const gemma4_bf16 *x, const gemma4_bf16 *b, gemma4_bf16 *y, int T, int H, int op, float scale, int valid, gemma4Stream_t s) {
+    point_k<<<grid(size_t(T) * H), B, 0, s>>>(x, b, y, T, H, op, scale, valid);
+    GEMMA4_CHECK_KERNEL_LAUNCH(s, "audio pointwise");
+}
+void audio_conv_rmsnorm(const gemma4_bf16 *x, const gemma4_bf16 *w, gemma4_bf16 *y, int T, int H, float eps, gemma4Stream_t s) {
+    auto floor2 = [](int n) {int p=1;while(p<=n/2){p*=2;
+}return p; };
+    int vec = 4;
+    while (T % vec) {
+        vec /= 2;
+    }
+    int width = std::min(floor2(T / vec), 64), lanes = std::min(floor2(H), 512 / width);
+    width = std::min(floor2(T / vec), 512 / lanes);
+    int values = (H + lanes - 1) / lanes, groups = 1, grid = (T / vec + width - 1) / width;
+    gemma4DeviceProp_t prop;
+    int device;
+    auto error = gemma4GetDevice(&device);
+    if (!error) {
+        error = gemma4GetDeviceProperties(&prop, device);
+    }
+    if (error) {
+        throw std::runtime_error(std::string("[Gemma4Audio] reduction properties: ") + gemma4GetErrorString(error));
+    }
+    int target = prop.multiProcessorCount * 4;
+    if (values >= 64 && grid <= target) {
+        groups = std::max(std::min((target + grid - 1) / grid, (values + 7) / 8), (values + 63) / 64);
+    }
+    conv_rms_k<<<T, B, size_t(std::max(lanes * groups, lanes)) * sizeof(float), s>>>(x, w, y, T, H, eps, lanes, groups);
+    GEMMA4_CHECK_KERNEL_LAUNCH(s, "audio strided-order convolution RMSNorm");
+}
+void audio_depthwise(const gemma4_bf16 *x, const gemma4_bf16 *w, gemma4_bf16 *y, int T, int H, int K, int valid, gemma4Stream_t s) {
+    depth_k<<<grid(size_t(T) * H), B, 0, s>>>(x, w, y, T, H, K, valid);
+    GEMMA4_CHECK_KERNEL_LAUNCH(s, "audio masked causal depthwise convolution");
+}
+void audio_positions(gemma4_bf16 *y, const float *inv, int P, int H, gemma4Stream_t s) {
+    positions_k<<<grid(size_t(P) * H), B, 0, s>>>(y, inv, P, H);
+    GEMMA4_CHECK_KERNEL_LAUNCH(s, "audio sinusoidal relative positions");
+}
+void audio_pack_attention(const gemma4_bf16 *q, const gemma4_bf16 *k, const gemma4_bf16 *v, const gemma4_bf16 *r, const gemma4_bf16 *w, float *qp, float *kp, float *vp, float *rp, int T, int heads, int D, int chunk, int left, float qs, float ks, gemma4Stream_t s) {
+    pack_attention_k<<<grid(size_t(heads) * ((T + chunk - 1) / chunk) * (chunk + left - 1) * D), B, 0, s>>>(q, k, v, r, w, qp, kp, vp, rp, T, heads, D, chunk, left, qs, ks);
+    GEMMA4_CHECK_KERNEL_LAUNCH(s, "audio FP32 blocked Q K V R packing");
+}
+void audio_cap_scores(float *ac, const float *bd, int T, int heads, int chunk, int left, int valid, int rows, float cap, float invalid, gemma4Stream_t s) {
+    score_epilogue_k<<<grid(size_t(rows) * (chunk + left - 1)), B, 0, s>>>(ac, bd, T, heads, chunk, left, valid, cap, invalid);
+    GEMMA4_CHECK_KERNEL_LAUNCH(s, "audio relative shift softcap mask");
+}
+void audio_normalize(float *ac, int rows, int C, gemma4Stream_t s) {
+    softmax_k<<<rows, B, 0, s>>>(ac, rows, C);
+    GEMMA4_CHECK_KERNEL_LAUNCH(s, "audio blocked FP32 softmax");
+}
+void audio_score_epilogue(float *ac, const float *bd, int T, int heads, int chunk, int left, int valid, int rows, float cap, float invalid, gemma4Stream_t s) {
+    audio_cap_scores(ac, bd, T, heads, chunk, left, valid, rows, cap, invalid, s);
+    audio_normalize(ac, rows, chunk + left - 1, s);
+}
+void audio_unpack_attention(const float *x, gemma4_bf16 *y, int T, int heads, int D, int chunk, int valid, gemma4Stream_t s) {
+    unpack_attention_k<<<grid(size_t(T) * heads * D), B, 0, s>>>(x, y, T, heads, D, chunk, valid);
+    GEMMA4_CHECK_KERNEL_LAUNCH(s, "audio blocked attention BF16 output");
+}
+} // namespace gemma4

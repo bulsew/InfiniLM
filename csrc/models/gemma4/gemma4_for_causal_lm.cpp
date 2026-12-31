@@ -1,12 +1,13 @@
 #ifdef GEMMA4_WITH_METAX
 #include "gemma4_for_causal_lm.hpp"
-#include "cache/kv_cache.hpp"
-#include <limits>
 #include "cache/base_cache.hpp"
+#include "cache/kv_cache.hpp"
 #include "global_state/forward_context.hpp"
+#include "kernels/gemma4_audio_kernels.h"
 #include "kernels/gemma4_dense_kernels.h"
 #include "runtime/runtime.hpp"
 #include <algorithm>
+#include <limits>
 namespace gemma4 {
 namespace {
 class WeightNode : public infinilm::weights::ModelWeights {
@@ -26,12 +27,29 @@ public:
     }
 };
 } // namespace
-Gemma4ForCausalLM::Gemma4ForCausalLM(const std::string &path, int cap) : decoder(std::make_shared<StrictDecoder>(Gemma4Config::from_json(path), cap)) {}
+Gemma4ForCausalLM::Gemma4ForCausalLM(const std::string &path, int cap, bool metadata_only) : request_config_(Gemma4Config::from_json(path)) {
+    if (!metadata_only) {
+        decoder = std::make_shared<StrictDecoder>(request_config_, cap);
+    }
+}
+std::shared_ptr<StrictDecoder> Gemma4ForCausalLM::require_decoder() const {
+    if (!decoder) {
+        throw std::invalid_argument("[Gemma4Audio] metadata-only request validator has no text decoder");
+    }
+    return decoder;
+}
+void Gemma4ForCausalLM::validate_audio_request(const std::vector<int64_t> &ids, bool payload) const {
+    int64_t audio = request_config_.effective_token_ids.at("audio_token_id").get<int64_t>();
+    if (!request_config_.has_audio_tower && (payload || std::find(ids.begin(), ids.end(), audio) != ids.end())) {
+        throw std::invalid_argument("[Gemma4Audio] audio input requested for a model without an audio tower");
+    }
+}
 Gemma4ForCausalLM::Gemma4ForCausalLM(infinilm::runtime::Runtime &rt, std::shared_ptr<infinilm::config::ModelConfig> c, const infinilm::engine::distributed::RankInfo &rank, infinilm::backends::AttentionBackend, const infinilm::layers::moe::EPConfig &) {
     if (rt.device().type() != infinilm::runtime::Device::Type::kMetax || rt.device().index() != 0 || rank.tp_size != 1 || rank.pp_size != 1) {
         throw std::runtime_error("strict gemma4 requires single device rank on metax:0");
     }
     model_config_ = c;
+    request_config_ = Gemma4Config::from_json_string(c->get_config_json().dump());
     decoder = std::make_shared<StrictDecoder>(Gemma4Config::from_json_string(c->get_config_json().dump()), 512);
     auto root = bind_child("model", std::make_shared<WeightNode>());
     for (auto &[name, shape] : decoder->weights.expected) {
@@ -46,19 +64,29 @@ Gemma4ForCausalLM::Gemma4ForCausalLM(infinilm::runtime::Runtime &rt, std::shared
         }
     }
 }
-void Gemma4ForCausalLM::reset_cache(int n) { decoder->reset_cache(n); }
-void Gemma4ForCausalLM::trim_memory() {decoder->trim_memory();}
-nlohmann::json Gemma4ForCausalLM::memory_pool_stats() const {return pool_stats_json(decoder->memory_pool->stats());}
+void Gemma4ForCausalLM::reset_cache(int n) { require_decoder()->reset_cache(n); }
+void Gemma4ForCausalLM::trim_memory() { require_decoder()->trim_memory(); }
+nlohmann::json Gemma4ForCausalLM::memory_pool_stats() const { return pool_stats_json(require_decoder()->memory_pool->stats()); }
 void Gemma4ForCausalLM::reset_cache(const infinilm::cache::CacheConfig *cache, infinilm::global_state::ForwardContext &, infinilm::backends::AttentionBackend, const infinilm::engine::distributed::RankInfo &) {
-    auto cfg=dynamic_cast<const infinilm::cache::StaticKVCacheConfig *>(cache);
-    if(cache&&!cfg) {throw std::runtime_error("[Gemma4Memory] native decoder requires static cache configuration");}
-    if(cfg&&cfg->max_batch_size()!=1) {throw std::runtime_error("[Gemma4Memory] native decoder requires batch size one");}
-    size_t cap=cfg?cfg->max_cache_len():size_t(decoder->capacity);
-    if(cap==std::numeric_limits<infinilm::runtime::Size>::max()) {cap=decoder->capacity;}
-    if(cap>size_t(std::numeric_limits<int>::max())) {throw std::runtime_error("[Gemma4Memory] capacity exceeds integer range");}
+    require_decoder();
+    auto cfg = dynamic_cast<const infinilm::cache::StaticKVCacheConfig *>(cache);
+    if (cache && !cfg) {
+        throw std::runtime_error("[Gemma4Memory] native decoder requires static cache configuration");
+    }
+    if (cfg && cfg->max_batch_size() != 1) {
+        throw std::runtime_error("[Gemma4Memory] native decoder requires batch size one");
+    }
+    size_t cap = cfg ? cfg->max_cache_len() : size_t(decoder->capacity);
+    if (cap == std::numeric_limits<infinilm::runtime::Size>::max()) {
+        cap = decoder->capacity;
+    }
+    if (cap > size_t(std::numeric_limits<int>::max())) {
+        throw std::runtime_error("[Gemma4Memory] capacity exceeds integer range");
+    }
     reset_cache(int(cap));
 }
 void Gemma4ForCausalLM::process_weights_after_loading(infinilm::runtime::Runtime &rt, bool) {
+    require_decoder();
     rt.syncStream();
     for (auto &[n, e] : decoder->weights.entries) {
         e.copied = e.storage->bytes;
@@ -66,7 +94,28 @@ void Gemma4ForCausalLM::process_weights_after_loading(infinilm::runtime::Runtime
     decoder->weights.assert_all_resident_on_metax0();
 }
 infinilm::InfinilmModel::Output Gemma4ForCausalLM::forward(const Input &input, infinilm::global_state::ForwardContext &fc) const {
-    if (!input.input_ids || input.input_ids->empty() || input.pixel_values || input.gemma4_multimodal_payload) {
+    validate_audio_request({}, bool(input.gemma4_audio_features));
+    if (!request_config_.has_audio_tower && input.input_ids && !input.input_ids->empty()) {
+        auto ids = *input.input_ids;
+        if (ids->dtype() != infinilm::runtime::DataType::kInt64 || ids->device().type() != infinilm::runtime::Device::Type::kMetax || !ids->is_contiguous()) {
+            throw std::invalid_argument("[Gemma4Audio] device token validation requires contiguous metax INT64");
+        }
+        auto guard_stream = decoder ? decoder->stream : nullptr;
+        DeviceBuffer flag(sizeof(int));
+        int found = 0;
+        runtime_check(gemma4MemsetAsync(flag.data, 0, 4, guard_stream), "audio rejection flag init");
+        audio_check_ids(reinterpret_cast<const int64_t *>(ids->data()), ids->numel(), request_config_.effective_token_ids.at("audio_token_id").get<int64_t>(), static_cast<int *>(flag.data), guard_stream);
+        runtime_check(gemma4MemcpyAsync(&found, flag.data, 4, gemma4MemcpyDeviceToHost, guard_stream), "audio rejection status");
+        runtime_check(gemma4StreamSynchronize(guard_stream), "audio rejection decision");
+        if (found) {
+            throw std::invalid_argument("[Gemma4Audio] audio token in model without audio tower");
+        }
+    }
+
+    if (!decoder) {
+        throw std::invalid_argument("[Gemma4Audio] metadata-only model cannot execute text inference");
+    }
+    if (!input.input_ids || input.input_ids->empty() || input.pixel_values || input.gemma4_multimodal_payload || input.gemma4_audio_features) {
         throw std::runtime_error("strict gemma4 expects a text input_ids request");
     }
     auto &rt = fc.require_runtime();
@@ -80,7 +129,14 @@ infinilm::InfinilmModel::Output Gemma4ForCausalLM::forward(const Input &input, i
     size_t rows = input.sample_all_positions ? ids->size(1) : 1;
     return {infinilm::runtime::Tensor::from_blob(out, {rows, size_t(decoder->config.vocab_size)}, infinilm::runtime::DataType::kBFloat16, rt.device(), decoder), {}};
 }
-uintptr_t Gemma4ForCausalLM::forward_logits_at_last_token(const std::vector<int64_t> &ids, bool all) {
+uintptr_t Gemma4ForCausalLM::forward_logits_at_last_token(const std::vector<int64_t> &ids, bool all, uintptr_t audio_features) {
+    validate_audio_request(ids, audio_features != 0);
+    if (audio_features) {
+        throw std::invalid_argument("[Gemma4Audio] encode audio separately before multimodal integration");
+    }
+    if (!decoder) {
+        throw std::invalid_argument("[Gemma4Audio] metadata-only model cannot execute text inference");
+    }
     std::lock_guard<std::recursive_mutex> lock(decoder->execution_mutex);
     if (ids.empty() || std::any_of(ids.begin(), ids.end(), [&](auto id) { return id < 0 || id >= decoder->config.vocab_size || (decoder->config.hidden_size_per_layer_input && id >= decoder->config.vocab_size_per_layer_input); })) {
         throw std::runtime_error("token index out of embedding range");
@@ -91,7 +147,14 @@ uintptr_t Gemma4ForCausalLM::forward_logits_at_last_token(const std::vector<int6
     runtime_check(gemma4StreamSynchronize(decoder->stream), "complete forward");
     return reinterpret_cast<uintptr_t>(logits);
 }
-std::vector<int64_t> Gemma4ForCausalLM::generate(const std::vector<int64_t> &ids, int max_new, const std::vector<int64_t> &eos) {
+std::vector<int64_t> Gemma4ForCausalLM::generate(const std::vector<int64_t> &ids, int max_new, const std::vector<int64_t> &eos, uintptr_t audio_features) {
+    validate_audio_request(ids, audio_features != 0);
+    if (audio_features) {
+        throw std::invalid_argument("[Gemma4Audio] encode audio separately before multimodal integration");
+    }
+    if (!decoder) {
+        throw std::invalid_argument("[Gemma4Audio] metadata-only model cannot execute generation");
+    }
     std::lock_guard<std::recursive_mutex> lock(decoder->execution_mutex);
     if (max_new < 0 || ids.size() + max_new > size_t(decoder->capacity)) {
         throw std::runtime_error("generation exceeds linear cache capacity");
