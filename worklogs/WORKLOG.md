@@ -18,7 +18,7 @@
 | Step 5.1 | 已完成 | 5bd6736 |
 | Step 5.2 | 已完成 | 84f002b |
 | Step 5.3 | 已完成 | 30fb7a5 |
-| Step 6.1 | 已完成 | 待回填 |
+| Step 6.1 | 已完成 | c0ea4f1 |
 
 ---
 
@@ -4461,3 +4461,12 @@ Margin按完整FP32分数计算：`M=max(abs(Lu),abs(Lv))`，`ULP_BF16(M)=2**(fl
 
 - **已就绪的输出物**：离线同前缀接口、六路及额外对照诊断器、完整张量证据、Markdown/JSON报告、流式FP32执行器、两项生产修复和统一验收脚本。完整证据位于 `build/gemma4-step6.1/`，构建产物及权重不加入Git。
 - **下一步计划**：等待用户给出下一 Step；后续修改先运行基础GPU冒烟，保留当前四道窄间距分歧的严格RC=1，任何新增分歧重新按完整六路和FP32规则审计。
+
+- **提交与远端验证**：本步源码和本日志共同提交为 `c0ea4f1b020e21781b7ab7793c61bd247b39deb8`，实际输出 `20 files changed, 1537 insertions(+), 80 deletions(-)`；首次推送已验证本地与远端完整SHA相同。随后以独立日志提交回填本目录，构建产物和权重未进入提交。实际执行：
+
+  ```bash
+  git commit -m "feat(gemma4): add six-way numerical diagnostics and reference isolation"
+  git push origin feat/gemma4-metax
+  git rev-parse HEAD
+  git ls-remote origin refs/heads/feat/gemma4-metax
+  ```
