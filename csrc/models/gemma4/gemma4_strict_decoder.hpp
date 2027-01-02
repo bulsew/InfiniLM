@@ -22,6 +22,13 @@ public:
     bool owns_stream = true;
     int capacity = 512, position = 0;
     bool probes_enabled = false;
+    // Offline-only last-step snapshots. No host copies occur in forward().
+    bool diagnostic_logits_enabled = false;
+    int diagnostic_detail_layer = -1;
+    int diagnostic_prompt_rows = 0, diagnostic_total_rows = 0;
+    size_t diagnostic_forward_calls = 0;
+    size_t chronological_kv_peak_bytes = 0;
+    size_t chronological_kv_reserved_view_bytes = 0;
     const int32_t *image_groups = nullptr;
     std::map<std::string, std::shared_ptr<DeviceBuffer>> work, cosines, sines;
     std::unique_ptr<Gemma4KVCache> kv_cache;
@@ -42,6 +49,8 @@ public:
     void prepare_rope();
     void probe(const std::string &, gemma4_bf16 *, std::vector<int64_t>);
     void linear(const gemma4_bf16 *, const gemma4_bf16 *, gemma4_bf16 *, int, int, int);
+    void normalise(const gemma4_bf16 *, const gemma4_bf16 *, gemma4_bf16 *, int, int, int, float);
+    size_t chronological_kv_workspace_bytes() const;
     void mm(const gemma4_bf16 *, const gemma4_bf16 *, gemma4_bf16 *, int, int, int, int, bool = false);
     gemma4_bf16 *attention(const LayerSpec &, gemma4_bf16 *, int, int);
     gemma4_bf16 *layer(const LayerSpec &, gemma4_bf16 *, gemma4_bf16 *, int, int);

@@ -24,7 +24,7 @@ MemoryPlan make_memory_plan(const Gemma4Config &c, int cap, bool reference) {
     if (cap <= 0 || cap > c.max_position_embeddings) { throw std::runtime_error("[Gemma4Memory] invalid cache capacity"); }
     MemoryPlan p;
     size_t T=cap,H=c.hidden_size,L=c.num_hidden_layers,P=c.hidden_size_per_layer_input;
-    size_t qd=0,kd=0,F=0,Q=0;
+    size_t qd=0,kd=0,F=0,Q=0,decode_arena=0;
     std::map<std::string,size_t> types;
     for (auto &s:c.layer_specs) {
         qd=std::max(qd,size_t(s.num_q_heads)*s.head_dim);
@@ -32,6 +32,12 @@ MemoryPlan make_memory_plan(const Gemma4Config &c, int cap, bool reference) {
         F=std::max(F,size_t(s.ffn_intermediate_size));
         Q=std::max(Q,size_t(s.num_q_heads));
         types[s.layer_type]=s.head_dim;
+        if (s.is_sliding && !reference && T > size_t(*s.sliding_window)) {
+            size_t n=*s.sliding_window;
+            size_t prefix=(product({4,size_t(s.num_q_heads),n})+255)&~size_t(255);
+            size_t one_kv=(product({2,n,size_t(s.num_kv_heads),size_t(s.head_dim)})+255)&~size_t(255);
+            decode_arena=std::max(decode_arena,prefix+2*one_kv+4*n);
+        }
         if (!s.owns_kv) { continue; }
         size_t slots=s.is_sliding&&!reference?size_t(*s.sliding_window):T;
         p.kv_bytes+=product({4,slots,size_t(s.num_kv_heads),size_t(s.head_dim)});
@@ -43,7 +49,7 @@ MemoryPlan make_memory_plan(const Gemma4Config &c, int cap, bool reference) {
         }
     }
     for(auto &t:types) { p.rope_bytes+=product({4,T,t.second}); }
-    p.attention_bytes=product({4,Q,std::min<size_t>(512,T),T});
+    p.attention_bytes=std::max(product({4,Q,std::min<size_t>(512,T),T}),decode_arena);
     for(auto n:{"hidden","norm","attn_projected","ff","final_norm"}) {p.work_bytes[n]=product({2,T,H});}
     for(auto n:{"q","qn","qr","joined"}) {p.work_bytes[n]=product({2,T,qd});}
     for(auto n:{"k","kn","kr","v","vn"}) {p.work_bytes[n]=product({2,T,kd});}

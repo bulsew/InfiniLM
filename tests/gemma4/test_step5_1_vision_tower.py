@@ -190,43 +190,90 @@ def formulas():
                 shape_correction=dict(approved=True,original_patches=4480,official_patches=10080,pooling_kernel=3,query_chunk=512,head_group=1,pv_query_padding=1024,group_order_correction_approved=True))
     save('formulas.json',result);print('VISION_FORMULAS_PASS',json.dumps(result),flush=True)
 
-def real_precision(limit=0):
-    path='/data/models/gemma-4-E2B-it';config=Gemma4Config.from_pretrained(path,local_files_only=True)
+def real_reference():
+    # Official and native BLAS execution are isolated: alternating their
+    # handles in one MACA process reproducibly faults at the next native QK.
+    # Save complete tensors, not Top-k or summary metrics.
+    from safetensors.torch import save_file
+    path='/data/models/gemma-4-E2B-it'
+    config=Gemma4Config.from_pretrained(path,local_files_only=True)
     tensors=checkpoint_tensors(path);ref=Reference(config,tensors)
-    native,residency=load_vision_model(path)
-    scalars={k:v for k,v in native.expected_weights().items() if k.endswith(('input_min','input_max','output_min','output_max'))}
-    assert len(scalars)==448 and all(v==[1] for v in scalars.values())
-    residency['device_clipping_scalars']=len(scalars)
     processor=AutoProcessor.from_pretrained(path,local_files_only=True)
-    rows=[];seen=set()
+    packet={};seen=set();index=0
     for case in cases()['vision']:
         batch=prepare(processor,case,'vision')
         for j,image in enumerate(case['images']):
             key=(image,case['max_soft_tokens'],json.dumps(case.get('preprocess',{}),sort_keys=True))
             if key in seen:continue
             seen.add(key)
-            pixels=batch['pixel_values'][j].float();pos=batch['image_position_ids'][j]
+            pixels=batch['pixel_values'][j].to(DTYPE).float().contiguous()
+            pos=batch['image_position_ids'][j].contiguous()
             with torch.inference_mode():
-                # The earlier Golden generator uses on_device(..., BF16),
-                # which rounds pixel values before model-side scaling.
-                pixels=pixels.to(DTYPE).float()
                 expected=ref.get_image_features(pixels.unsqueeze(0).to('cuda',dtype=DTYPE),pos.unsqueeze(0).to('cuda'))
-                out,tower,audit=native_call(native,pixels,pos,config.text_config.hidden_size)
-                m=metrics(out,expected.pooler_output[0]);t=metrics(tower,expected.last_hidden_state)
-                row=dict(case=case['id'],image=image,budget=case['max_soft_tokens'],features=m,tower=t,**audit)
-                rows.append(row);save('real-attempt.json',rows);print('REAL_VISION',json.dumps(row),flush=True)
-                # Gate each complete feature matrix; retain per-token minima as extra diagnostics.
-                assert m['cos_sim']>.9999 and t['cos_sim']>.9999,row
-                if case['id']=='V01':
-                    with safe_open('artifacts/gemma4_golden/E2B/golden_micro_E2B.safetensors',framework='pt') as f:g=f.get_tensor('vision_tower.last_hidden_state')
-                    golden=metrics(tower,g);assert golden['min_token_cos']>.9999,golden
-                    row['golden']=golden
-            del out,tower,expected
+                torch.cuda.synchronize()
+                packet[f'{index}.features']=expected.pooler_output[0].detach().cpu().contiguous()
+                packet[f'{index}.tower']=expected.last_hidden_state.detach().cpu().contiguous()
+            packet[f'{index}.pixels']=pixels
+            packet[f'{index}.positions']=pos
+            index+=1
+            print('REAL_REFERENCE',case['id'],j,index,flush=True)
+            del expected
+    OUT.mkdir(parents=True,exist_ok=True)
+    save_file(packet,str(OUT/'real-reference.safetensors'))
+    print('STEP_5_1_REAL_REFERENCE_PASS',index,flush=True)
+
+
+def real_precision(limit=0):
+    # This subprocess genuinely recomputes the official reference every run.
+    # A stale archive or a subset of vocabulary/features cannot substitute.
+    with (OUT/'real-reference.log').open('w') as log:
+        subprocess.run([sys.executable,'-u',str(Path(__file__).resolve()),'--mode','real_reference'],
+                       stdout=log,stderr=subprocess.STDOUT,check=True)
+    # Initialize this process's native interoperability context only after
+    # the official worker has exited; no overlapping active GPU contexts.
+    warm=torch.ones(16,16,device='cuda',dtype=DTYPE)
+    warm=warm@warm;torch.cuda.synchronize();del warm;clean()
+    path='/data/models/gemma-4-E2B-it';config=Gemma4Config.from_pretrained(path,local_files_only=True)
+    native,residency=load_vision_model(path)
+    scalars={k:v for k,v in native.expected_weights().items() if k.endswith(('input_min','input_max','output_min','output_max'))}
+    assert len(scalars)==448 and all(v==[1] for v in scalars.values())
+    residency['device_clipping_scalars']=len(scalars)
+    processor=AutoProcessor.from_pretrained(path,local_files_only=True)
+    rows=[];seen=set();index=0
+    with safe_open(str(OUT/'real-reference.safetensors'),framework='pt',device='cpu') as packet:
+        for case in cases()['vision']:
+            batch=prepare(processor,case,'vision')
+            for j,image in enumerate(case['images']):
+                key=(image,case['max_soft_tokens'],json.dumps(case.get('preprocess',{}),sort_keys=True))
+                if key in seen:continue
+                seen.add(key)
+                pixels=batch['pixel_values'][j].to(DTYPE).float().contiguous();pos=batch['image_position_ids'][j]
+                # Match every actual processor input before trusting this
+                # independently computed complete official feature tensor.
+                assert torch.equal(pixels,packet.get_tensor(f'{index}.pixels'))
+                assert torch.equal(pos,packet.get_tensor(f'{index}.positions'))
+                expected_features=packet.get_tensor(f'{index}.features')
+                expected_tower=packet.get_tensor(f'{index}.tower')
+                with torch.inference_mode():
+                    out,tower,audit=native_call(native,pixels,pos,config.text_config.hidden_size)
+                    m=metrics(out,expected_features);t=metrics(tower,expected_tower)
+                    row=dict(case=case['id'],image=image,budget=case['max_soft_tokens'],features=m,tower=t,
+                             reference_process_isolated=True,**audit)
+                    rows.append(row);save('real-attempt.json',rows);print('REAL_VISION',json.dumps(row),flush=True)
+                    assert m['cos_sim']>.9999 and t['cos_sim']>.9999,row
+                    if case['id']=='V01':
+                        with safe_open('artifacts/gemma4_golden/E2B/golden_micro_E2B.safetensors',framework='pt') as f:g=f.get_tensor('vision_tower.last_hidden_state')
+                        golden=metrics(tower,g);assert golden['min_token_cos']>.9999,golden
+                        row['golden']=golden
+                index+=1;del out,tower,expected_features,expected_tower
+                if limit and len(rows)>=limit:break
             if limit and len(rows)>=limit:break
-        if limit and len(rows)>=limit:break
+        if not limit:
+            assert len(packet.keys())==4*len(rows)
     save('real.json',dict(rows=rows,residency=residency,unique_cases=len(rows)))
-    del native,ref,tensors,processor;clean()
+    del native,processor;clean()
     print('REAL_VISION_PASS',len(rows),flush=True)
+
 
 def synthetic_tensors(config,expected):
     gen=torch.Generator().manual_seed(20261229)
@@ -390,17 +437,24 @@ def physical_pressure():
     del native,harness,processor;clean()
 
 if __name__=='__main__':
-    parser=argparse.ArgumentParser();parser.add_argument('--mode',choices=['formulas','real','synthetic_reference','synthetic','pressure','all'],default='all');parser.add_argument('--limit',type=int,default=0);args=parser.parse_args()
+    parser=argparse.ArgumentParser();parser.add_argument('--mode',choices=['formulas','real','real_reference','synthetic_reference','synthetic','pressure','all'],default='all');parser.add_argument('--limit',type=int,default=0);args=parser.parse_args()
     torch.manual_seed(20261229);torch.set_num_threads(8)
-    # Initialize the image's customized Torch GPU runtime and BLAS before any
-    # native handle is created in this interoperability test process.
-    torch.cuda.init()
-    warm=torch.ones(16,16,device='cuda',dtype=DTYPE)
-    warm=warm@warm
-    torch.cuda.synchronize()
-    del warm
-    clean()
+    if args.mode=='all':
+        for mode in ['formulas','real','synthetic_reference','synthetic','pressure']:
+            subprocess.run([sys.executable,'-u',str(Path(__file__).resolve()),'--mode',mode,'--limit',str(args.limit)],check=True)
+        print('STEP_5_1_ALL_PASS',flush=True)
+        raise SystemExit(0)
+    # The real mode must launch its official worker before initializing a GPU
+    # context in this parent. All other modes use the original warmup here.
+    if args.mode!='real':
+        torch.cuda.init()
+        warm=torch.ones(16,16,device='cuda',dtype=DTYPE)
+        warm=warm@warm
+        torch.cuda.synchronize()
+        del warm
+        clean()
     if args.mode in ['formulas','all']:formulas()
+    if args.mode=='real_reference':real_reference()
     if args.mode in ['real','all']:real_precision(args.limit)
     if args.mode in ['synthetic_reference','all']:synthetic_reference()
     if args.mode in ['synthetic','all']:synthetic_precision(args.limit)

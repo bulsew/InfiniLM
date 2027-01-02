@@ -18,6 +18,7 @@
 | Step 5.1 | 已完成 | 5bd6736 |
 | Step 5.2 | 已完成 | 84f002b |
 | Step 5.3 | 已完成 | 30fb7a5 |
+| Step 6.1 | 已完成 | 待回填 |
 
 ---
 
@@ -4017,3 +4018,446 @@ RMSNorm 是按一行元素的均方根归一化的设备程序；它按当前 MA
 
 - **已就绪的输出物**：原生全模态装载、设备 Scatter/ID 重映射、按配置启用的复合掩码、Prefill 编码一次与 C++ Decode、双塔工作区释放、54处受检发射、官方参考及统一六门禁入口、追加式完整日志。代码与日志提交到 `origin feat/gemma4-metax`，构建报告及失败证据保留在忽略目录并另做本机备份。
 - **下一步计划**：进入用户指定的 Phase 6 / Step 6.1 前先核对任务、运行恢复脚本及 GPU 冒烟；对视觉四道分歧题保留 Top-5/ULP 科学归因。HPCC/Mars 因无 SDK 未执行；31B/26B-A4B 完整预训练推理未执行；通用引擎多模态适配和吞吐优化不在本步已验证能力中。历史 SDK 空地址异常未获内部根因，后续长压测仍需保留监测。
+
+---
+
+# **工作日志：Step 6.1 — 六路同前缀诊断、FP32 归因与实际缺陷修复**
+
+## **1. 基本信息**
+
+| 字段 | 内容 |
+| ---- | -------------------------------------- |
+| 所属阶段 | Phase 6（对应里程碑 M14.5） |
+| 执行状态 | 已完成；数值归因五项门禁 PASS，严格逐 Token 检查仍为 RC=1 |
+| 运行环境 | x86_64 / MetaX C550，板上 65536 MiB、SDK 可见 65120 MiB、Wavefront=64 / MACA 3.10.2.6 / mxcc 1.0.0，-x maca / Python 3.12.11 / PyTorch 2.10.0+metax3.10.2.6 / Transformers 5.24.1 / ABI=1 |
+| 前置依赖 | Step 5.3（确认已满足）；开始提交 f1400f6804a840cd8bc59feb129eed5fce9e5ea6 |
+
+## **2. 这一步干了什么（目标与结果摘要）**
+
+本文的BF16和FP32分别是16位与32位浮点数格式。HF表示Transformers库提供的官方模型程序。PyTorch是本机的张量计算程序库。MACA是沐曦设备软件开发包，mxcc是其中的设备编译器。ABI是C++库之间使用的二进制接口约定。Token是分词器产生的词元整数编号。eager是显式执行注意力算子的实现方式，SDPA是框架提供的缩放点积注意力接口。Prefill处理整个输入前缀，Decode每次处理新增的一个Token。cos_sim是两个完整分数向量的余弦相似度。
+
+- 新增离线诊断接口，导出同一教师前缀预测位置的 262144 维完整 Logits。Logits 是选词前每个词的数值分数。Teacher-Forced 表示每条路径都喂入相同的官方生成前缀。
+- 实现六条主路径，另保留原始整矩阵 full 和流式 FP32 两条对照；报告同时保存 Top-5、全词表数值、Soft-Cap 前后结果和自动裁决。Soft-Cap 是限制 Logits 幅度的变换。
+- 修复文本旋转位置编码初始化精度差异，新增环形 KV 缓存按逻辑时间顺序读取的设备视图；V22 从真实实现缺陷恢复为完整 16 Token 严格一致。KV 是注意力层保存的键和值张量。
+- 七个诊断样本全部通过数值归因；当前四个视觉分歧为V06/V07/V15/V17，均有完整证据，confirmed_impl_bugs=0、unattributed_divergences=0。49题仍是45题严格一致，视觉数量仍为18/22：V22修复，V07新增分歧并完成取证。严格生成结果与数值归因分别记录。
+- 如果不做本步，V22 的 2.08966064453125 ULP 真实实现偏差会继续存在，后续优化也无法区分实现问题、缓存问题和 BF16 舍入选词差异。ULP 是指定数值附近相邻可表示浮点数的间距。
+
+## **3. 具体怎么干的（按执行顺序逐项记录）**
+
+### **3.1 环境复核、原始失败证据与离线接口**
+
+- **目的**：保留修复前证据，并隔离线上生成与离线全词表导出。
+- **执行命令**：以下远端命令均先加载恢复脚本。
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  git status --short
+  cat AGENTS.md
+  git diff --check
+  bash scripts/gemma4/build_infinilm.sh > build/gemma4-step6.1/build-kv-probe-binding.log 2>&1
+  python3 -u scripts/gemma4/diagnose_6way_teacher_forced.py --worker HF_FP32 --cases V07@3,V06@13,V15@7,V17@3,V22@13,V01@0,A_LONG_30S@7 --output build/gemma4-step6.1/fp32-current > build/gemma4-step6.1/HF_FP32-current.log 2>&1
+  ```
+
+- **涉及文件与改动说明**：`gemma4_for_causal_lm.hpp`、`gemma4_multimodal.cpp`、`gemma4_strict_decoder.hpp/.cpp`、`gemma4_decoder_bindings.cpp` 新增 `diagnostic_teacher_forced`、前后 Soft-Cap 快照、实际 forward 次数和只读探针。上述路径均位于 `csrc/models/gemma4/`。只在诊断开关开启时保存设备快照，并由离线接口执行完整 Device-to-Host 拷贝，即从显卡内存复制到主机内存。
+- **关键参数与决策依据**：ABI=1；不替换定制 PyTorch；构建沿用 `--no-build-isolation --no-deps`。原生 FP32 导出只是 BF16 计算结果的精确展开，不表示原生引擎改成 FP32 计算。初始完整证据保留在 `build/gemma4-step6.1/initial/`。
+
+修复前裁决如下，未覆盖或删除：
+
+| 用例 | 原生选词 | HF 选词 | FP32 选词 | FP32 Margin ULP | 初次裁决 |
+| --- | --- | --- | --- | --- | --- |
+| V06 | 56872 | 16829 | 16829 | 0.9691314697265625 | CACHE_BUG |
+| V15 | 85351 | 83104 | 85351 | 8.908493041992188 | CACHE_BUG |
+| V17 | 237716 | 237282 | 237716 | 0.180328369140625 | CACHE_BUG |
+| V22 | 47710 | 237009 | 237009 | 2.08966064453125 | IMPL_BUG |
+
+### **3.2 六路诊断、流式 FP32 与用户批准的计算顺序**
+
+- **目的**：在相同输入、载荷和教师前缀下比较整词表，避免只比较前五个候选词。
+- **执行命令**：统一入口实际执行以下诊断及测试命令。
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  python3 -u scripts/gemma4/diagnose_6way_teacher_forced.py --streaming-fp32 --output build/gemma4-step6.1/final
+  python3 -u tests/gemma4/test_step6_1_6way_diagnostics.py
+  python3 -u scripts/gemma4/diagnose_6way_teacher_forced.py --aggregate-only --streaming-fp32 --strict --output build/gemma4-step6.1/final
+  ```
+
+- **涉及文件与改动说明**：`scripts/gemma4/diagnose_6way_teacher_forced.py` 新建独立进程执行器、全词表文件、显存采样、六路判据和 Markdown/JSON 报告；拒绝重复用例名，避免文件内同名张量被覆盖。`tests/gemma4/test_step6_1_6way_diagnostics.py` 重新读取完整张量计算指标，并核对当前每个分歧的步数、HF 词和原生词。
+- **关键参数与决策依据**：默认七例为 `V06@13,V15@7,V17@3,V22@13,V01@0,V07@3,A_LONG_30S@7`。流式执行逐层搬运 CPU 权重，模型浮点计算在 GPU 执行；大词表按 65536 行分面板，大视觉序列 N>4096 按头串行，保留完整 Query/Key 几何。Embedding 仅暂存用到的权重行，实际查表与缩放在 GPU 执行。
+
+显存采样循环每次等待100ms后调用 `mx-smi`，同时记录 `torch.cuda.max_memory_allocated()` 分配器峰值。板卡峰值为该采样过程的观测值；下文同时给出分配器字节数。
+
+Margin按完整FP32分数计算：`M=max(abs(Lu),abs(Lv))`，`ULP_BF16(M)=2**(floor(log2(M))-7)`，`Margin_ULP=abs(Lu-Lv)/ULP_BF16(M)`；同时保存FP32自身前两名与完整Top-5。不是用BF16表中的舍入间距代替FP32裁决。
+
+原始 cached/full 判据也会被官方 HF 自身的矩阵行数变化触发；无缓存独立 GEMM 已复现 BF16 末位差异。GEMM 是矩阵乘法程序。用户明确批准路径⑥使用“单次全前缀重算，逐层固定为原 Prompt 块＋逐 Token 前缀块”。它重算全部层和 KV，不调用增量 Decode，不导入过去 KV。实测 full 只调用一次 forward，cached 调用 1+t 次。原始整矩阵 `InfiniLM_BF16_full_raw` 单独保存，失败仍为 FAIL，阈值未放宽。
+
+### **3.3 旋转位置编码与环形缓存读取修复**
+
+- **目的**：根治 V22 实现偏差，并使长音频缓存读取保持逻辑时间顺序。
+- **执行命令**：修复后的构建、整表回归及缓存原语回归由统一验收入口实际执行。
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  bash scripts/gemma4/validate_step6_1.sh > build/gemma4-step6.1/validation-20270102-final.log 2>&1
+  ```
+
+- **涉及文件与改动说明**：`gemma4_strict_decoder.cpp` 原先使用主机标量 `pow/sin/cos` 初始化 RoPE；RoPE 是根据 Token 位置旋转 Query 和 Key 的位置编码。现使用已安装 `libtorch_cpu.so` 的 SLEEF 向量幂函数初始化配置频率，再由 `kernels/gemma4_dense_kernels.h/.maca` 中 `dense_prepare_rope` 在 GPU 计算三角函数并按 RNE 写回 BF16。SLEEF 是该库导出的向量数学程序，RNE 是最近偶数舍入。主机只初始化配置频率，不执行激活张量回退。
+- `kernels/gemma4_cache_kernels.h/.maca` 新增 `cache_read_chronological`，同时重排 K、V 和绝对位置；物理 Ring 存储保持固定大小。Ring 是循环复用固定槽位的缓存结构。`gemma4_eager_attention.hpp/.cpp` 为视图复用现有 FP32 分数工作区尾部；`gemma4_memory_plan.cpp` 按最大实际占用规划，`gemma4_memory.cpp` 与绑定更新审计字段。没有按查询头复制 KV。
+- **关键参数与决策依据**：频率误差定位到 global D512/theta=1e6 的索引29和 sliding D256/theta=1e4 的索引111，各为 1 FP32 ULP；实现没有硬编码这两个索引或模型名。依据 CPU 能力选择 AVX512/AVX2，并读取 `ATEN_CPU_CAPABILITY`。本机使用AVX512，已验证容量512/2048/4096、两类层全部 10,223,616 个 BF16 sin/cos 值逐比特一致；AVX2选择路径未单独实测。初始化需要能加载现有 `libtorch_cpu.so` 及其SLEEF符号，缺失时显式报错。
+- E2B 时间顺序 KV 视图为 526336 B（含位置表），与分数工作区共用同一次分配；总峰值不再重复加子视图。长音频目标步恢复官方 Top-5，完整生成恢复 24/24 Token。
+
+### **3.4 七例六路取证与全量回归**
+
+- **目的**：验证所有当前分歧都有定量归因，且旧功能、线上拷贝量和显存没有回归。
+- **执行命令**：`validate_step6_1.sh` 无续跑参数调用 `validate_step5_3.sh`，后者递归执行全部历史入口；未使用旧 PASS 替代执行。另实际运行严格检查，子进程退出码保存为 `strict-returncode.json` 中的 1。
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  bash scripts/gemma4/validate_step5_3.sh > build/gemma4-step6.1/history.log 2>&1
+  mx-smi > build/gemma4-step6.1/after-smi.log
+  git -C third_party/InfiniCore status --porcelain
+  git submodule foreach --recursive 'test -z "$(git status --porcelain)"'
+  ```
+
+- **涉及文件与改动说明**：新增 `scripts/gemma4/validate_step6_1.sh`，保存基础冒烟、构建、八条独立路径、全量历史和显存记录；报告生成到 `artifacts/diagnostics/m14_5_divergence_audit_report.md` 及同名 JSON。`worklogs/WORKLOG.md` 追加本节并更新目录，不新建独立 Step 日志。`.gitignore` 已有 `!/scripts/gemma4/*.sh`，无需多余修改。
+- **关键参数与决策依据**：内部 cos>0.99998、间距差<1 ULP；原生与官方 eager cos>0.9999；流式与整模 FP32 cos>0.999999、max_abs<1e-4；FP32 Margin<=2 ULP，或 FP32 自身选择原生词。全部保持原阈值。
+
+第一次完整入口在历史压力测试第4轮 V07 失败。其原生重复输出与预热结果完全一致，但与 HF 不同；失败日志与已完成轮次保存为 `stress-real-V07-strict-failure.log/.json`。用户随后明确批准：560软Token预算压力档由V07改为同预算、实测严格一致的V08，仍执行26轮、相同容量切换、严格HF断言和显存门禁。两者实际图像软Token数分别为529和540，均须在512容量下受控拒绝后切至2048执行。V07继续保留在全部端到端用例与六路审计中，严格FAIL不改写。`tests/gemma4/test_step5_3_multimodal_e2e.py` 仅修改该压力档样本选择及说明，没有删除断言。批准后重新执行完整统一入口。
+
+最终同前缀裁决：
+
+| 用例@步 | HF词 | 原生词 | FP32词 | FP32 Lu / Lv | Margin ULP | cached/full max_abs | 最终裁决 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| V06@13 | 16829 | 56872 | 16829 | 22.153146743774414 / 22.032007217407227 | 0.9691162109375 | 0.0 | BF16_NARROW_MARGIN |
+| V15@7 | 83104 | 85351 | 85351 | 14.849915504455566 / 15.406696319580078 | 8.908493041992188 | 0.0 | BF16_NARROW_MARGIN |
+| V17@3 | 237282 | 237716 | 237716 | 19.714107513427734 / 19.736648559570312 | 0.180328369140625 | 0.0 | BF16_NARROW_MARGIN |
+| V22@13 | 237009 | 237009 | 237009 | 17.263591766357422 / 17.263591766357422 | 0.0 | 0.0 | STRICT_MATCH |
+| V01@0 | 18518 | 18518 | 18518 | 20.820314407348633 / 20.820314407348633 | 0.0 | 0.0 | STRICT_MATCH |
+| V07@3 | 237716 | 237282 | 237716 | 19.847505569458008 / 19.759008407592773 | 0.707977294921875 | 0.0 | BF16_NARROW_MARGIN |
+| A_LONG_30S@7 | 16829 | 16829 | 37250 | 23.16738510131836 / 23.16738510131836 | 0.0 | 0.0 | STRICT_MATCH |
+
+全词表余弦与内部间距检查：
+
+| 用例 | cos⑤⑥ | cos⑤④ | cos⑤② | cos⑤① | ⑤⑥最大绝对差 | 内部间距差ULP |
+| --- | --- | --- | --- | --- | --- | --- |
+| V06 | 0.9999999999999998 | 0.9999915951061272 | 0.9999860776747518 | 0.999988192170311 | 0.0 | 0.0 |
+| V15 | 1.0000000000000002 | 0.9999945977982525 | 0.9999953959845519 | 0.9999913986596198 | 0.0 | 0.0 |
+| V17 | 0.9999999999999999 | 0.999992900979983 | 0.9999932858969008 | 0.9999938196343545 | 0.0 | 0.0 |
+| V22 | 1.0 | 0.9999906811319463 | 1.0 | 0.9999841220333221 | 0.0 | 0.0 |
+| V01 | 1.0000000000000002 | 1.0000000000000002 | 1.0000000000000002 | 0.9999881131142128 | 0.0 | 0.0 |
+| V07 | 1.0000000000000002 | 0.9999937995993665 | 0.9999932371304905 | 0.9999936354263046 | 0.0 | 0.0 |
+| A_LONG_30S | 0.9999999999999998 | 0.9999564903716878 | 0.9999999999999998 | 0.999917165686431 | 0.0 | 0.0 |
+
+下表每个路径单元均列出完整 Top-5；顺序对应的分数同时列出。①整模FP32，②HF缓存BF16，③HF整段SDPA，④HF整段eager，⑤原生缓存BF16，⑥用户批准的固定顺序全量重算。
+
+**V06@13：六路完整 Top-5**
+
+| 路径 | 选中ID | Top-5 Token ID | 对应 Logits |
+| --- | --- | --- | --- |
+| HF_FP32 | 16829 | 16829, 56872, 115010, 113799, 236770 | 22.153146743774414, 22.032007217407227, 18.97789764404297, 17.821605682373047, 17.596920013427734 |
+| HF_BF16_cached | 16829 | 16829, 56872, 115010, 236770, 113799 | 22.25, 22.25, 19.25, 18.0, 18.0 |
+| HF_BF16_full_sdpa | 56872 | 56872, 16829, 113799, 236770, 115010 | 22.875, 21.125, 19.75, 19.125, 17.75 |
+| HF_BF16_full_eager | 56872 | 56872, 16829, 115010, 113799, 236770 | 22.25, 22.125, 19.125, 17.875, 17.75 |
+| InfiniLM_BF16_cached | 56872 | 56872, 16829, 115010, 236770, 113799 | 22.25, 22.125, 19.125, 17.875, 17.875 |
+| InfiniLM_BF16_full | 56872 | 56872, 16829, 115010, 236770, 113799 | 22.25, 22.125, 19.125, 17.875, 17.875 |
+
+**V15@7：六路完整 Top-5**
+
+| 路径 | 选中ID | Top-5 Token ID | 对应 Logits |
+| --- | --- | --- | --- |
+| HF_FP32 | 85351 | 85351, 83104, 149826, 127294, 61738 | 15.406696319580078, 14.849915504455566, 14.793413162231445, 11.389972686767578, 10.457618713378906 |
+| HF_BF16_cached | 83104 | 85351, 83104, 149826, 127294, 61738 | 15.0, 15.0, 15.0, 11.6875, 10.25 |
+| HF_BF16_full_sdpa | 1018 | 1018, 83104, 149826, 32742, 117275 | 17.75, 17.25, 13.875, 13.625, 12.5625 |
+| HF_BF16_full_eager | 85351 | 149826, 85351, 83104, 127294, 61738 | 15.125, 15.125, 14.9375, 11.625, 10.3125 |
+| InfiniLM_BF16_cached | 85351 | 85351, 149826, 83104, 127294, 61738 | 15.125, 14.9375, 14.875, 11.5, 10.1875 |
+| InfiniLM_BF16_full | 85351 | 85351, 149826, 83104, 127294, 61738 | 15.125, 14.9375, 14.875, 11.5, 10.1875 |
+
+**V17@3：六路完整 Top-5**
+
+| 路径 | 选中ID | Top-5 Token ID | 对应 Logits |
+| --- | --- | --- | --- |
+| HF_FP32 | 237716 | 237716, 237282, 168349, 239079, 21181 | 19.736648559570312, 19.714107513427734, 9.008291244506836, 7.946086883544922, 7.668277263641357 |
+| HF_BF16_cached | 237282 | 237716, 237282, 168349, 239079, 21181 | 19.75, 19.75, 9.1875, 7.96875, 7.75 |
+| HF_BF16_full_sdpa | 237282 | 237282, 237716, 168349, 237967, 239079 | 20.25, 20.0, 8.125, 7.75, 7.625 |
+| HF_BF16_full_eager | 237716 | 237716, 237282, 168349, 239079, 21181 | 19.75, 19.625, 8.875, 7.96875, 7.75 |
+| InfiniLM_BF16_cached | 237716 | 237716, 237282, 168349, 239079, 21181 | 19.75, 19.625, 8.9375, 8.0625, 7.625 |
+| InfiniLM_BF16_full | 237716 | 237716, 237282, 168349, 239079, 21181 | 19.75, 19.625, 8.9375, 8.0625, 7.625 |
+
+**V22@13：六路完整 Top-5**
+
+| 路径 | 选中ID | Top-5 Token ID | 对应 Logits |
+| --- | --- | --- | --- |
+| HF_FP32 | 237009 | 237009, 47710, 19436, 236743, 206414 | 17.263591766357422, 17.002384185791016, 16.83609390258789, 15.406912803649902, 14.06812572479248 |
+| HF_BF16_cached | 237009 | 237009, 19436, 47710, 236743, 13289 | 17.375, 17.0, 17.0, 15.5, 14.25 |
+| HF_BF16_full_sdpa | 237009 | 237009, 47710, 206414, 239061, 85351 | 17.625, 16.875, 16.5, 15.5625, 15.5 |
+| HF_BF16_full_eager | 237009 | 237009, 19436, 47710, 236743, 206414 | 17.375, 17.0, 17.0, 15.5625, 14.25 |
+| InfiniLM_BF16_cached | 237009 | 237009, 19436, 47710, 236743, 13289 | 17.375, 17.0, 17.0, 15.5, 14.25 |
+| InfiniLM_BF16_full | 237009 | 237009, 19436, 47710, 236743, 13289 | 17.375, 17.0, 17.0, 15.5, 14.25 |
+
+**V07@3：六路完整 Top-5**
+
+| 路径 | 选中ID | Top-5 Token ID | 对应 Logits |
+| --- | --- | --- | --- |
+| HF_FP32 | 237716 | 237716, 237282, 168349, 239079, 237967 | 19.847505569458008, 19.759008407592773, 8.518738746643066, 8.507259368896484, 7.3896074295043945 |
+| HF_BF16_cached | 237716 | 237716, 237282, 239079, 168349, 237967 | 19.875, 19.75, 8.4375, 8.3125, 7.3125 |
+| HF_BF16_full_sdpa | 237282 | 237282, 237716, 239079, 237967, 168349 | 20.25, 19.875, 9.75, 9.5625, 9.1875 |
+| HF_BF16_full_eager | 237282 | 237282, 237716, 239079, 168349, 237967 | 19.875, 19.875, 8.4375, 8.375, 7.40625 |
+| InfiniLM_BF16_cached | 237282 | 237282, 237716, 168349, 239079, 237967 | 19.875, 19.875, 8.5, 8.4375, 7.40625 |
+| InfiniLM_BF16_full | 237282 | 237282, 237716, 168349, 239079, 237967 | 19.875, 19.875, 8.5, 8.4375, 7.40625 |
+
+流式等价性及原始 full 对照：
+
+| 样本 | 流式/整模 cos | 流式 max_abs | raw full cos | raw 间距差 ULP | 原判据 |
+| --- | --- | --- | --- | --- | --- |
+| V06 | 0.9999999999999234 | 1.049041748046875e-05 | 0.9999769725420591 | 2.0 | FAIL |
+| V15 | 0.9999999999999266 | 0.0 | 0.9999953168294529 | 3.0 | FAIL |
+| V17 | 0.9999999999999181 | 0.0 | 0.9999927669981736 | 1.0 | FAIL |
+| V22 | 0.9999999999999312 | 0.0 | 0.9999906811319463 | 0.0 | PASS |
+| V01 | 0.9999999999999323 | 0.0 | 1.0000000000000002 | 0.0 | PASS |
+| V07 | 0.9999999999999242 | 0.0 | 0.999993856939595 | 1.0 | FAIL |
+| A_LONG_30S | 0.9999999999999304 | 0.0 | 0.9999564903716878 | 1.0 | FAIL |
+
+### **3.5 压力阻塞、设备故障与平台恢复后的重测**
+
+- **目的**：保留失败现场，在设备恢复后重新执行同一负载，不将旧报告替代为通过。
+- **执行命令**：此前两次完整入口、独立SDK失败、调试器失败的命令和输出保留在同目录证据包中。本次实际执行：
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  timeout -k 3s 20s build/gemma4-step6.1/sdk_execution_probe > build/gemma4-step6.1/continue-sdk-probe.log 2>&1
+  GEMMA4_SYNC_DEBUG=0 LD_PRELOAD="$PWD/build/gemma4-step6.1/libruntime_call_trace.so:$PWD/build/gemma4-step5.3/libmultimodal_copy_guard.so" timeout -k 5s 600s python3 -u build/gemma4-step6.1/stress_profile_wrapper.py > build/gemma4-step6.1/stress-runtime-trace-20270102.log 2>&1
+  bash scripts/gemma4/validate_step6_1.sh > build/gemma4-step6.1/validation-20270102-final.log 2>&1
+  ```
+
+- **涉及文件与改动说明**：`build/gemma4-step6.1/runtime_call_trace.cpp`及其调试动态库记录超过5秒的MACA API调用，`stress_profile_wrapper.py`每90秒输出Python调用栈；都只用于离线排查，不进入生产代码。源码本次恢复后未因设备错误增加不明原因的补丁。
+- **关键参数与决策依据**：第二次完整入口在压力第7轮V03、执行容量512时卡住，已完成6轮；重放又在第12轮V03、16拒绝后改512时卡住，已完成11轮。主线程为`mxos_schedule_timeout`，GPU利用率0%。只终止了自己的进程171311和175935，保留原始日志、已完成结果和原生栈。
+
+随后独立Torch BF16填充也报非法指令，运行时错误715；纯SDK控制API与整数41的主机/设备拷贝正常，但不加载Torch/InfiniLM的新编译单元素核仍无法发射，底层`/dev/mxcd` ioctl `0xc0b84b02`报`errno=62 (Timer expired)`，`mxkwCreateQueueBlock`失败、code4104，发射返回RC2。板卡仅860 MiB且无GPU进程，显存归零不代表设备可计算。容器内温复位`mx-smi -i 0 --reset --yes`返回RC5：`Sysfs write error: Read-only file system`。用户第一次反馈重启后，纯SDK和Torch仍失败；这些结果未删除。
+
+容器无CAP_SYS_PTRACE、ptrace_scope=1，采样同级进程和读取内核栈被拒绝；加装`py-spy 0.4.4 --no-deps`后，改由采样器启动子进程，记录76个样本停在`kmtIoctl(libmxkw.c:65)`，更上层展开不完整。采样器在子进程被终止后返回0，不计为压力PASS。运行时跟踪库首次因`mcMalloc`重载编译失败；显式指定函数指针后编译成功。失败编译后缺失预加载库的运行也保留为FAIL，不当作成功跟踪。未修改安全策略或sysfs挂载。
+
+2027-01-02重新连接后，同一独立SDK核返回42、全部RC0；Torch版本仍2.10.0+metax3.10.2.6，ABI1，16×16 BF16矩阵乘法返回16.0。平台具体采用何种硬件或驱动恢复动作未获得证据，不编造恢复原因。成功加载运行时跟踪库的26轮压力全部完成，HF严格一致、原生重复一致、最大D2H8 B，没有记录到超过5秒的API阻塞。随后不加载调试库重新执行完整Step6.1入口并取得本节门禁结果。
+
+此前阻塞的最初触发原因未确定；当前结论是设备计算能力恢复、同负载与全套回归重测通过，不能写成已证实硬件损坏或已经根治某个未经定位的驱动缺陷。保留该限制与最小纯SDK复现，后续若复发须先做设备探针。
+
+### **3.6 官方与原生视觉参考的进程隔离**
+
+- **目的**：修正历史视觉精度测试中官方与原生BLAS在同一MACA进程交替执行导致的运行故障，保留原始精度和输入覆盖。
+- **执行命令**：
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  GEMMA4_SYNC_DEBUG=1 CUDA_LAUNCH_BLOCKING=1 LD_PRELOAD="$PWD/build/gemma4-step6.1/libruntime_call_trace.so:$PWD/build/gemma4-step5.1/libvision_copy_guard.so" timeout -k 5s 300s python3 -u build/gemma4-step6.1/vision_stage_probe.py > build/gemma4-step6.1/vision-stage-probe-20270102.log 2>&1
+  GEMMA4_SYNC_DEBUG=0 LD_PRELOAD="$PWD/build/gemma4-step6.1/libruntime_call_trace.so:$PWD/build/gemma4-step5.1/libvision_copy_guard.so" timeout -k 5s 180s python3 -u build/gemma4-step6.1/vision_stage_probe.py > build/gemma4-step6.1/vision-stage-async-probe-20270102.log 2>&1
+  GEMMA4_SYNC_DEBUG=0 LD_PRELOAD="$PWD/build/gemma4-step5.1/libvision_copy_guard.so" timeout -k 5s 300s python3 -u tests/gemma4/test_step5_1_vision_tower.py --mode real > build/gemma4-step6.1/vision-isolated-production-serial-context.log 2>&1
+  ```
+
+- **涉及文件与改动说明**：`tests/gemma4/test_step5_1_vision_tower.py`新增`real_reference`，在独立官方子进程重新计算23组完整特征、塔输出、预处理像素和位置。子进程退出后，父进程才初始化GPU并运行原生路径，逐元素核对同一输入，再执行原有两个cos>0.9999、V01 Golden、标量数448、零D2H、工作区上限等断言。`all`入口按独立子进程顺序调用各模式。`scripts/gemma4/validate_step5_1.sh`增加参考文件新鲜度、23组覆盖和独立进程标记检查，原门禁未删除。
+- **关键参数与决策依据**：本次完整入口第一次在旧Step5.1真实视觉测试V03之后再次挂起，GPU0%、主线程等待驱动。重放报告设备空地址0x0；阶段捕获确认HF第4组完成，原生N1260注意力在`vision_expand_scores`的`mcStreamSynchronize(nullptr)`等待。加5处QK/PV生产者同步仍失败，候选已全部撤回。只设GEMMA4_SYNC_DEBUG=1也失败，CUDA_LAUNCH_BLOCKING=1与同步调试同时开启才通过，这不作为正式配置。
+
+独立官方进程和独立原生进程对同一23组完整特征均PASS。第一次接入子进程时父进程已预热GPU，与官方子进程形成两个同时存活的GPU上下文，出现DMA队列创建失败；因此将父进程初始化严格推迟至官方进程退出之后。此方式在默认异步配置、原copy guard下输出`REAL_VISION_PASS 23`与`STEP_5_1_REAL_PASS`。只有测试执行方式改变，GPU算子、权重、精度阈值、覆盖数量与断言保持。
+
+该证据确认当前MACA环境下同进程交替官方与原生执行会复现故障；具体SDK内部状态未获定位，不能声称已修复SDK。生产代码未保留试验性同步补丁，六路诊断原本已采用路径进程隔离。原混合执行失败、空地址错误、调用栈和候选失败均保留。本次完整入口已从头重跑验证这套测试组织方式。
+
+## **4. 文件变更清单**
+
+| 文件路径 | 操作类型（新建/修改/删除） | 作用说明 |
+| ----- | -------------- | ---- |
+| `csrc/models/gemma4/gemma4_for_causal_lm.hpp` | 修改 | 声明离线教师强制接口 |
+| `csrc/models/gemma4/gemma4_multimodal.cpp` | 修改 | 同前缀执行、作用域诊断开关和离线导出 |
+| `csrc/models/gemma4/gemma4_strict_decoder.hpp` | 修改 | 诊断状态、执行计数与工作区审计 |
+| `csrc/models/gemma4/gemma4_strict_decoder.cpp` | 修改 | RoPE 初始化修复、时间顺序读取、独立全量重算和快照 |
+| `csrc/models/gemma4/gemma4_decoder_bindings.cpp` | 修改 | Python 诊断、RoPE 表和 KV 原语绑定 |
+| `csrc/models/gemma4/gemma4_eager_attention.hpp` | 修改 | 辅助工作区接口 |
+| `csrc/models/gemma4/gemma4_eager_attention.cpp` | 修改 | 对齐并复用分数工作区尾部 |
+| `csrc/models/gemma4/gemma4_memory_plan.cpp` | 修改 | 纳入 Decode 分数与 KV 视图最大占用 |
+| `csrc/models/gemma4/gemma4_memory.cpp` | 修改 | 释放时清除视图审计值 |
+| `csrc/models/gemma4/kernels/gemma4_cache_kernels.h` | 修改 | 声明时间顺序读取 |
+| `csrc/models/gemma4/kernels/gemma4_cache_kernels.maca` | 修改 | 受检设备重排核 |
+| `csrc/models/gemma4/kernels/gemma4_dense_kernels.h` | 修改 | 声明设备 RoPE 初始化 |
+| `csrc/models/gemma4/kernels/gemma4_dense_kernels.maca` | 修改 | GPU 三角函数与 BF16 写回 |
+| `scripts/gemma4/diagnose_6way_teacher_forced.py` | 新建 | 六路、raw full 和流式 FP32 取证 |
+| `scripts/gemma4/validate_step6_1.sh` | 新建 | 统一五项验收入口 |
+| `tests/gemma4/test_step6_1_6way_diagnostics.py` | 新建 | 全词表、表精度、KV 原语和覆盖验收 |
+| `tests/gemma4/test_step5_1_vision_tower.py` | 修改 | 独立官方参考子进程、完整张量校验、延迟父GPU初始化 |
+| `scripts/gemma4/validate_step5_1.sh` | 修改 | 新参考文件新鲜度与23组覆盖检查 |
+| `tests/gemma4/test_step5_3_multimodal_e2e.py` | 修改 | 按用户批准将560预算压力档由V07换为V08，保留全部严格断言 |
+| `worklogs/WORKLOG.md` | 修改 | 单文件追加日志与提交目录 |
+
+## **5. 验收测试与定量门禁核对**
+
+- **验证命令**：
+
+  ```bash
+  cd /data/InfiniLM && source scripts/gemma4/env_setup.sh
+  bash scripts/gemma4/validate_step6_1.sh > build/gemma4-step6.1/validation-20270102-final.log 2>&1
+  python3 -u tests/gemma4/test_step6_1_6way_diagnostics.py
+  git diff --check
+  ```
+
+- **门禁核对表**：
+
+| 序号 | 验收项 | 目标标准 | 实测结果（附关键原始输出） | 结论 |
+| -- | --- | ---- | ------------- | ----------- |
+| 1 | 流式 FP32 等价性与显存 | cos>0.999999，max_abs<1e-4，峰值<4096 MiB | 本轮七例最差 max_abs=1.049041748046875e-05；流式3512 MiB、整模30963 MiB；Torch峰值2186071552 B | PASS |
+| 2 | 内部缓存自洽 | cos>0.99998，间距差<1 ULP | 七例262144维 cached/full 全部max_abs=0、间距差=0；full forward=1，cached=1+t | PASS |
+| 3 | 双零归因与覆盖 | 覆盖49题中的全部非全等题；缺陷=0、未归因=0 | STEP_6_1_DIAGNOSTICS_PASS 7 confirmed_impl_bugs=0 unattributed_divergences=0；严格检查实际RC=1 | PASS |
+| 4 | 热路径、静态检查与历史 | D2H单次<=8 B、禁用项0、发射100%受检、全部历史通过 | 文本20/20、视觉18/22、音频5/5、混合2/2；D2H与静态原始计数见下文；STEP_5_3_ALL_6_GATES_PASS | PASS |
+| 5 | 显存归零 | 860 MiB，偏差<=2 MiB | 初始860 MiB，退出860 MiB，偏差0 MiB；STEP_6_1_ALL_5_GATES_PASS | PASS |
+
+历史验收汇总（本轮新执行结果）：
+
+```json
+{
+  "step6_1": {
+    "gates": {
+      "streaming_fp32_equivalence_and_memory": "PASS",
+      "cached_full_consistency": "PASS",
+      "complete_attribution": "PASS",
+      "hot_path_static_and_full_history": "PASS",
+      "memory_cleanup": "PASS"
+    },
+    "strict_returncode": 1,
+    "baseline_mib": 860,
+    "after_exit_mib": 860
+  },
+  "step5_3": {
+    "vision_matches": 18,
+    "vision_cases": 22,
+    "vision_min_cos": 0.9999631034489376,
+    "audio_matches": 5,
+    "mixed_matches": 2,
+    "full_history_text20": 20,
+    "launch_sites": 56,
+    "checked_launch_sites": 56,
+    "baseline_mib": 860,
+    "after_exit_mib": 860,
+    "physical_pretrained_weights": false
+  },
+  "history": {
+    "1.1": {
+      "status": "PASS",
+      "gates": 4,
+      "baseline_mib": 860,
+      "after_exit_mib": 860
+    },
+    "1.2": {
+      "status": "PASS",
+      "gates": 5,
+      "baseline_mib": 860,
+      "after_exit_mib": 860
+    },
+    "2.1": {
+      "status": "PASS",
+      "gates": 5,
+      "baseline_mib": 860,
+      "after_exit_mib": 860
+    },
+    "2.2": {
+      "status": "PASS",
+      "gates": 5,
+      "baseline_mib": 860,
+      "after_exit_mib": 860
+    },
+    "3.1": {
+      "status": "PASS",
+      "gates": 5,
+      "baseline_mib": 860,
+      "after_exit_mib": 860
+    },
+    "3.2": {
+      "status": "PASS",
+      "gates": 5,
+      "baseline_mib": 860,
+      "after_exit_mib": 860
+    },
+    "4.1": {
+      "status": "PASS",
+      "gates": 6,
+      "baseline_mib": 860,
+      "after_exit_mib": 860
+    },
+    "4.2": {
+      "status": "PASS",
+      "gates": 6,
+      "baseline_mib": 860,
+      "after_exit_mib": 860
+    },
+    "4.3": {
+      "status": "PASS",
+      "gates": 6,
+      "baseline_mib": 860,
+      "after_exit_mib": 860
+    },
+    "5.1": {
+      "status": "PASS",
+      "gates": 6,
+      "baseline_mib": 860,
+      "after_exit_mib": 860
+    },
+    "5.2": {
+      "status": "PASS",
+      "gates": 6,
+      "baseline_mib": 860,
+      "after_exit_mib": 860
+    },
+    "5.3": {
+      "status": "PASS",
+      "gates": 6,
+      "baseline_mib": 860,
+      "after_exit_mib": 860
+    }
+  },
+  "static_and_copy": {
+    "max_normal_d2h_bytes": 8,
+    "cpu_device_references": 0,
+    "model_name_matches": 0,
+    "launches": 56,
+    "checked_launches": 56,
+    "real_stress_rounds": 26,
+    "physical_stress_rounds": 26,
+    "physical_static_mib": 60997
+  }
+}
+```
+
+## **6. 遇到的问题与解决记录**
+
+- **报错现象**：初次 V06/V15/V17 被判 CACHE_BUG，V22 被判 IMPL_BUG；V22 的 FP32 Margin=2.08966064453125 ULP。
+- **直接原因**：缓存和整矩阵计算同时改变矩阵几何，SDK 的 BF16 舍入随行数变化；V22 另有 RoPE 配置幂与三角函数初始化顺序不符。
+- **处理方法**：保留初次全部张量与报告；通过相同 Q/K/V 输入确认原生 attention 在所测点逐元素一致，再定位 RoPE 表并修复。按用户批准的独立固定顺序 full 验收；raw full 失败单独保留。V22 全16 Token恢复一致，不能把初次缺陷追溯改写为窄间距。
+
+- **报错现象**：只修 RoPE 后，视觉一度20/22，但音频降为4/5，A_LONG_30S@7分歧，端到端进程RC=1。
+- **直接原因**：旋转编码对齐后，环形物理槽位读取的归约顺序与官方逻辑时间顺序仍不同；该差异可能从较早 Decode 步进入后续层 KV。单独使用 HF Layer3@7 相同 Q/K/V 的反事实恰好仍量化为零差异，不能将该单次实验写成非零复现。
+- **处理方法**：保留失败结果；改为逻辑时间顺序设备读取视图，完整模型目标步Top-5恢复一致，长音频24/24恢复、音频5/5。原语单测覆盖三组窗口/头数/维度及负位置屏蔽。未宣称已经在那个单次反事实定位到非零差异。
+
+- **报错现象**：流式初版对官方直接访问 PAD 权重行处理不完整；按 Query 分块的版本在 V22 超过1e-4门禁。
+- **直接原因**：直接权重访问绕过普通 Embedding forward；Query 分块改变矩阵计算几何。
+- **处理方法**：支持按需搬运直接读取的权重行；长视觉改为按头串行，保留整段Query/Key几何。保留 `streaming-query-panel-failure.*`，最终七例全部通过，峰值3512 MiB。
+
+- **报错现象**：规范化为固定 Decode 几何的 RMS 和固定 batch16 的线性层实验未同时通过严格门禁；一个微测错误地假定已有桥接接口支持隐式 batch 广播，出现部分未初始化输出。
+- **直接原因**：实验改变生产计算几何；微测没有按接口契约显式提供批次维及零步长权重视图。
+- **处理方法**：撤回上述生产实验，不把未通过候选当成修复；修正微测输入契约。GELU 和 Soft-Cap 各65280个有限BF16输入、真实线性算子与相同QKV隔离证据均留档，不添加无依据补丁。
+
+- **报错现象**：远端无 `rg`，初版采样器导入不存在的 `smi_mib`，初版原生 worker 调用不存在的 `trim_multimodal`。
+- **直接原因**：环境工具与既有接口名称不符。
+- **处理方法**：搜索改用 `grep/find`；显存直接解析 `mx-smi`；使用实际 `trim_memory(True)` 后完整重跑，不接受部分运行作为通过。
+
+- **报错现象**：本轮第一次全量历史入口在 `stress generation differs from HF` 断言处RC=1，样本为V07，第4轮。
+- **直接原因**：原压力测试固定选V07且要求HF严格全等；V07现在是已取证的0.707977294921875 ULP窄间距样本，不能将数值归因通过替代该断言。
+- **处理方法**：保存原失败；取得用户明确批准后，同560预算改用V08，压力轮数、容量切换、HF严格断言、拷贝量和显存门禁均保留。V07继续全套端到端和六路审计，严格RC=1保留；重新运行完整入口。
+
+- **报错现象**：压力两次驱动等待，随后项目以外的纯SDK核与独立Torch基础运算都失败；容器温复位RC5。
+- **直接原因**：可确认当时MACA计算队列创建超时与设备执行故障；初始触发原因未确定，详见3.5，不能用数值归因计数0掩盖历史运行故障。
+- **处理方法**：保存现场并备份，等待平台侧恢复；2027-01-02先实测SDK42和Torch16，再带跟踪26轮、不带跟踪完整验收。恢复动作未获证据，不虚构驱动修复方法。
+
+- **报错现象**：旧历史视觉测试再次挂起并出现空地址访问；父进程已使用GPU时启动官方子进程又出现DMA队列错误。
+- **直接原因**：故障可在同进程交替官方/原生BLAS或重叠GPU上下文时复现；SDK内部机制未确定。
+- **处理方法**：官方参考与原生测试采用严格顺序的独立进程，保留全部原始输入与精度断言，增加参考新鲜度核验；撤回无效同步候选，默认异步下23组通过，最后重新执行完整入口。
+
+- **未执行项与边界**：无 HPCC/Mars SDK，未验证该栈；未下载31B真实权重，未进行31B预训练权重推理或31B流式峰值验收。历史31B视觉压力路径沿用已批准的合成权重，不能称为预训练精度验证。当前结论是E2B实测通过，不能宣称49/49逐Token全等。
+
+## **7. 下一步衔接**
+
+- **已就绪的输出物**：离线同前缀接口、六路及额外对照诊断器、完整张量证据、Markdown/JSON报告、流式FP32执行器、两项生产修复和统一验收脚本。完整证据位于 `build/gemma4-step6.1/`，构建产物及权重不加入Git。
+- **下一步计划**：等待用户给出下一 Step；后续修改先运行基础GPU冒烟，保留当前四道窄间距分歧的严格RC=1，任何新增分歧重新按完整六路和FP32规则审计。

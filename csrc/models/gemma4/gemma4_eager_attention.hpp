@@ -11,6 +11,7 @@ public:
     explicit Gemma4EagerAttention(std::shared_ptr<MemoryPool> = nullptr);
     void release_workspace();
     void reserve_workspace(size_t, gemma4Stream_t);
+    void *reserve_auxiliary_workspace(size_t, size_t, gemma4Stream_t);
     ~Gemma4EagerAttention();
     Gemma4EagerAttention(const Gemma4EagerAttention &) = delete;
     Gemma4EagerAttention &operator=(const Gemma4EagerAttention &) = delete;

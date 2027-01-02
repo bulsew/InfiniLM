@@ -25,6 +25,10 @@ public:
     void clear_multimodal_request();
     void trim_multimodal(bool);
     uintptr_t prefill_multimodal(const std::vector<int64_t> &, const std::vector<int> &, const std::vector<std::vector<int64_t>> &, const std::vector<std::vector<int64_t>> &);
+    std::map<std::string, std::vector<float>> diagnostic_teacher_forced(
+        const std::vector<int64_t> &, const std::vector<int> &,
+        const std::vector<std::vector<int64_t>> &, const std::vector<std::vector<int64_t>> &,
+        const std::vector<int64_t> &, bool, bool = true);
     std::vector<int64_t> decode_multimodal(int, const std::vector<int64_t> &, bool = false);
     std::vector<int64_t> generate_multimodal(const std::vector<int64_t> &, const std::vector<int> &, const std::vector<std::vector<int64_t>> &, const std::vector<std::vector<int64_t>> &, int, const std::vector<int64_t> &);
 

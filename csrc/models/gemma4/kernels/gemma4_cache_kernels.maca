@@ -5,6 +5,17 @@ namespace gemma4 {
 namespace {
 constexpr int B = 256;
 unsigned blocks(size_t n) { return std::min<size_t>((n + B - 1) / B, 4096); }
+__global__ void chronological_read_k(const gemma4_bf16 *k, const gemma4_bf16 *v, const int32_t *positions,
+                                     gemma4_bf16 *out_k, gemma4_bf16 *out_v, int32_t *out_positions,
+                                     int N, int K, int D, int first, int cap) {
+    for (size_t i = size_t(blockIdx.x) * B + threadIdx.x; i < size_t(N) * K * D; i += size_t(B) * gridDim.x) {
+        int row = i / (K * D), column = i % (K * D);
+        size_t source = size_t((first + row) % cap) * K * D + column;
+        out_k[i] = k[source];
+        out_v[i] = v[source];
+        if (column == 0) out_positions[row] = positions[(first + row) % cap];
+    }
+}
 // Source is token-major [T,K,D]. The physical destination is [slots,K,D].
 // Only the last W tokens are written in a long prefill, so each slot has a
 // unique writer even when T > W. Its complete source is retained separately.
@@ -68,5 +79,14 @@ void cache_ring_mask(gemma4_bf16 *x, const int32_t *p, int Q, int T, int N, int 
 void cache_compare(const gemma4_bf16 *a, const gemma4_bf16 *b, int64_t *out, size_t n, gemma4Stream_t st) {
     compare_k<<<blocks(n), B, 0, st>>>(a, b, out, n);
     GEMMA4_CHECK_KERNEL_LAUNCH(st, "cache_compare");
+}
+void cache_read_chronological(const gemma4_bf16 *k, const gemma4_bf16 *v, const int32_t *positions,
+                              gemma4_bf16 *out_k, gemma4_bf16 *out_v, int32_t *out_positions,
+                              int N, int K, int D, int first, int cap, gemma4Stream_t stream) {
+    if (!k || !v || !positions || !out_k || !out_v || !out_positions || N <= 0 || K <= 0 || D <= 0 || cap <= 0 || N > cap || first < 0) {
+        throw std::invalid_argument("invalid chronological KV read geometry");
+    }
+    chronological_read_k<<<blocks(size_t(N) * K * D), B, 0, stream>>>(k, v, positions, out_k, out_v, out_positions, N, K, D, first, cap);
+    GEMMA4_CHECK_KERNEL_LAUNCH(stream, "chronological KV-head read");
 }
 } // namespace gemma4

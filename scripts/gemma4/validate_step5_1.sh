@@ -31,6 +31,10 @@ for mode in ['formulas','real','synthetic','pressure']:
     assert (r/(mode+'.json')).stat().st_mtime>=start,mode
     assert 'STEP_5_1_'+mode.upper()+'_PASS' in (r/(mode+'.log')).read_text(),mode
 real=data['real']['rows'];synthetic=data['synthetic']['rows'];pressure=data['pressure']
+assert (r/'real-reference.log').stat().st_mtime>=start
+assert (r/'real-reference.safetensors').stat().st_mtime>=start
+assert 'STEP_5_1_REAL_REFERENCE_PASS 23' in (r/'real-reference.log').read_text()
+assert len(real)==23 and all(x['reference_process_isolated'] for x in real)
 assert len({Path(x['image']).name for x in real})==22
 assert {x['budget'] for x in real}=={70,140,280,560,1120}
 assert any(x['case']=='V12' and x['features']['shape'][0]==1008 for x in real)

@@ -5,6 +5,13 @@ namespace gemma4 {
 namespace {
 constexpr int B = 256;
 unsigned grid(size_t n) { return std::min<size_t>((n + B - 1) / B, 4096); }
+__global__ void prepare_rope_k(const float *inverse, gemma4_bf16 *cosines, gemma4_bf16 *sines, int capacity, int D) {
+    for (size_t i = size_t(blockIdx.x) * B + threadIdx.x; i < size_t(capacity) * D; i += size_t(B) * gridDim.x) {
+        float angle = float(i / D) * inverse[(i % D) % (D / 2)];
+        cosines[i] = f32_to_bf16(cosf(angle));
+        sines[i] = f32_to_bf16(sinf(angle));
+    }
+}
 __global__ void rope_k(const gemma4_bf16 *x, gemma4_bf16 *y, const gemma4_bf16 *c, const gemma4_bf16 *s, int T, int H, int D, int pos) {
     for (size_t i = size_t(blockIdx.x) * B + threadIdx.x; i < size_t(T) * H * D; i += size_t(B) * gridDim.x) {
         int d = i % D, t = i / (H * D);
@@ -123,6 +130,13 @@ __global__ void argmax_k(const gemma4_bf16 *x, int64_t *out, int n) {
 void dense_rope(const gemma4_bf16 *x, gemma4_bf16 *y, const gemma4_bf16 *c, const gemma4_bf16 *s, int T, int H, int D, int pos, gemma4Stream_t st) {
     rope_k<<<grid(size_t(T) * H * D), B, 0, st>>>(x, y, c, s, T, H, D, pos);
     GEMMA4_CHECK_KERNEL_LAUNCH(st, "dense_rope");
+}
+void dense_prepare_rope(const float *inverse, gemma4_bf16 *cosines, gemma4_bf16 *sines, int capacity, int D, gemma4Stream_t stream) {
+    if (!inverse || !cosines || !sines || capacity <= 0 || D <= 0 || D % 2) {
+        throw std::invalid_argument("invalid rotary table geometry");
+    }
+    prepare_rope_k<<<grid(size_t(capacity) * D), B, 0, stream>>>(inverse, cosines, sines, capacity, D);
+    GEMMA4_CHECK_KERNEL_LAUNCH(stream, "prepare rotary tables on device");
 }
 void dense_geglu(const gemma4_bf16 *g, const gemma4_bf16 *u, gemma4_bf16 *y, size_t n, gemma4Stream_t st) {
     geglu_k<<<grid(n), B, 0, st>>>(g, u, y, n);

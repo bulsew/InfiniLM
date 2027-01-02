@@ -32,6 +32,13 @@ void Gemma4EagerAttention::reserve_workspace(size_t bytes, gemma4Stream_t stream
         peak_bytes_ = std::max(peak_bytes_, bytes);
     }
 }
+void *Gemma4EagerAttention::reserve_auxiliary_workspace(size_t score_prefix, size_t bytes, gemma4Stream_t stream) {
+    if (score_prefix > std::numeric_limits<size_t>::max() - 255) throw std::invalid_argument("attention prefix overflow");
+    size_t offset = (score_prefix + 255) & ~size_t(255);
+    if (bytes > std::numeric_limits<size_t>::max() - offset) throw std::invalid_argument("attention auxiliary overflow");
+    reserve_workspace(offset + bytes, stream);
+    return static_cast<unsigned char *>(scores_->data) + offset;
+}
 void Gemma4EagerAttention::run(const gemma4_bf16 *q, const gemma4_bf16 *k, const gemma4_bf16 *v,
                                gemma4_bf16 *out, int T, int S, int Q, int K, int D,
                                int q_start_pos, int kv_start_pos, int window, float scale,

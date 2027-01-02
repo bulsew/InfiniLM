@@ -15,6 +15,7 @@ void StrictDecoder::release_dynamic_storage() {
     if (eager_attention) {
         eager_attention->release_workspace();
     }
+    chronological_kv_reserved_view_bytes = 0;
     image_groups = nullptr;
     position = 0;
     capacity = 0;

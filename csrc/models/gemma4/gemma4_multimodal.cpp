@@ -2,7 +2,79 @@
 #include "gemma4_for_causal_lm.hpp"
 #include "kernels/gemma4_dense_kernels.h"
 #include <algorithm>
+#include <cstring>
 namespace gemma4 {
+std::map<std::string, std::vector<float>> Gemma4ForCausalLM::diagnostic_teacher_forced(
+    const std::vector<int64_t> &ids, const std::vector<int> &types,
+    const std::vector<std::vector<int64_t>> &images, const std::vector<std::vector<int64_t>> &audios,
+    const std::vector<int64_t> &prefix, bool cached, bool fixed_full_geometry) {
+    auto d = require_decoder();
+    std::lock_guard<std::recursive_mutex> lock(d->execution_mutex);
+    if (ids.size() + prefix.size() > size_t(d->capacity)) {
+        throw std::invalid_argument("[Gemma4Diagnostic] prefix exceeds capacity");
+    }
+    for (auto id : prefix) {
+        if (id < 0 || id >= d->config.vocab_size ||
+            (d->config.hidden_size_per_layer_input && id >= d->config.vocab_size_per_layer_input)) {
+            throw std::invalid_argument("[Gemma4Diagnostic] invalid teacher-forced token");
+        }
+    }
+    struct FlagGuard {
+        bool &flag;
+        bool previous;
+        explicit FlagGuard(bool &f) : flag(f), previous(f) { flag = true; }
+        ~FlagGuard() { flag = previous; }
+    } guard(d->diagnostic_logits_enabled);
+    struct GeometryGuard {
+        StrictDecoder &decoder;
+        int prompt, total;
+        GeometryGuard(StrictDecoder &d, int p, int t) : decoder(d), prompt(d.diagnostic_prompt_rows), total(d.diagnostic_total_rows) {
+            decoder.diagnostic_prompt_rows = p;
+            decoder.diagnostic_total_rows = t;
+            decoder.diagnostic_forward_calls = 0;
+        }
+        ~GeometryGuard() {
+            decoder.diagnostic_prompt_rows = prompt;
+            decoder.diagnostic_total_rows = total;
+        }
+    } geometry(*d, !cached && fixed_full_geometry ? int(ids.size()) : 0, int(ids.size() + prefix.size()));
+    auto full_ids = ids;
+    auto full_types = types;
+    if (!cached) {
+        full_ids.insert(full_ids.end(), prefix.begin(), prefix.end());
+        if (!full_types.empty()) full_types.resize(full_ids.size(), 0);
+    }
+    prefill_multimodal(full_ids, full_types, images, audios);
+    auto logits = mm_logits_;
+    if (cached) {
+        auto token = d->buffer("diagnostic_teacher_token", 4);
+        for (auto id : prefix) {
+            runtime_check(gemma4MemcpyAsync(token, &id, 8, gemma4MemcpyHostToDevice, d->stream),
+                          "offline teacher-forced token");
+            // The loop-local host scalar must remain alive until its transfer completes.
+            runtime_check(gemma4StreamSynchronize(d->stream), "offline teacher token ready");
+            logits = d->forward(reinterpret_cast<const int64_t *>(token), 1, d->position, false);
+        }
+    }
+    std::map<std::string, std::vector<float>> result;
+    result["execution"] = {float(d->diagnostic_forward_calls), float(ids.size()), float(prefix.size()),
+                           float(!cached && fixed_full_geometry)};
+    for (auto name : {"before_softcap", "after_softcap"}) {
+        auto ptr = std::string(name) == "before_softcap" ? d->work.at("diagnostic_before_softcap")->bf() : logits;
+        std::vector<uint16_t> bits(d->config.vocab_size);
+        runtime_check(gemma4MemcpyAsync(bits.data(), ptr, bits.size() * 2,
+                                       gemma4MemcpyDeviceToHost, d->stream), "offline full-vocabulary export");
+        runtime_check(gemma4StreamSynchronize(d->stream), "offline logits ready");
+        auto &values = result[name];
+        values.resize(bits.size());
+        for (size_t i = 0; i < bits.size(); ++i) {
+            uint32_t expanded = uint32_t(bits[i]) << 16;
+            std::memcpy(&values[i], &expanded, sizeof(float));
+        }
+    }
+    mm_logits_ = nullptr;
+    return result;
+}
 void Gemma4ForCausalLM::initialize_multimodal(const std::string &path) {
     auto d = require_decoder();
     std::lock_guard<std::recursive_mutex> lock(d->execution_mutex);
@@ -64,7 +136,7 @@ nlohmann::json Gemma4ForCausalLM::multimodal_audit() {
         tensors += a["weights"]["metax0_tensors"].get<size_t>();
         bytes += a["weights"]["device_bytes"].get<size_t>();
     }
-    return {{"text", text}, {"vision", v}, {"audio", a}, {"active_weights", tensors}, {"device_bytes", bytes}, {"cpu_tensors", 0}, {"vision_encoder_call_count", vision_calls}, {"audio_encoder_call_count", audio_calls}, {"text_rope_buffers", d->cosines.size() + d->sines.size()}, {"vision_rope_buffers", vision_encoder ? 1 : 0}, {"audio_frequency_buffers", audio_encoder ? 1 : 0}, {"request_buffers", mm_buffers_.size()}, {"decode_trace_buffers", generation_trace.size()}, {"image_overlay_enabled", request_config_.use_bidirectional_attention.value_or("") == "vision"}};
+    return {{"text", text}, {"vision", v}, {"audio", a}, {"active_weights", tensors}, {"device_bytes", bytes}, {"cpu_tensors", 0}, {"vision_encoder_call_count", vision_calls}, {"audio_encoder_call_count", audio_calls}, {"text_rope_buffers", d->cosines.size() + d->sines.size()}, {"vision_rope_buffers", vision_encoder ? 1 : 0}, {"audio_frequency_buffers", audio_encoder ? 1 : 0}, {"request_buffers", mm_buffers_.size()}, {"decode_trace_buffers", generation_trace.size()}, {"chronological_kv_scratch_bytes", d->chronological_kv_workspace_bytes()}, {"chronological_kv_peak_bytes", d->chronological_kv_peak_bytes}, {"image_overlay_enabled", request_config_.use_bidirectional_attention.value_or("") == "vision"}};
 }
 void Gemma4ForCausalLM::clear_multimodal_request() {
     auto d = require_decoder();

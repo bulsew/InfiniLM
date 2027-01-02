@@ -1,6 +1,7 @@
 #pragma once
 #include "gemma4_common_kernels.h"
 namespace gemma4 {
+void dense_prepare_rope(const float *, gemma4_bf16 *, gemma4_bf16 *, int, int, gemma4Stream_t);
 void dense_rope(const gemma4_bf16 *, gemma4_bf16 *, const gemma4_bf16 *, const gemma4_bf16 *, int, int, int, int, gemma4Stream_t);
 void dense_geglu(const gemma4_bf16 *, const gemma4_bf16 *, gemma4_bf16 *, size_t, gemma4Stream_t);
 void dense_binary(const gemma4_bf16 *, const gemma4_bf16 *, gemma4_bf16 *, size_t, int, float, gemma4Stream_t);

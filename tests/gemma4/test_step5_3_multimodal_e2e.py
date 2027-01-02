@@ -199,7 +199,9 @@ class PeakSampler:
 def stress_real():
     model,residency=load_multimodal_model(MODEL,2048)
     reference=json.loads((OUT/'reference.json').read_text())
-    ids=['V01','V03','V05','V07','V09'];expected={};rows=[]
+    # Step 6.1: user approved V08 for the same 560-token budget. V07 stays
+    # in the full endpoint suite and six-way audit with its strict FAIL evidence.
+    ids=['V01','V03','V05','V08','V09'];expected={};rows=[]
     refs={x['id']:x for x in reference['rows']}
     with safe_open(str(OUT/'reference.safetensors'),framework='pt') as packet:
         # Warm every actual geometry before recording a static memory baseline.
